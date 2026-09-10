@@ -174,6 +174,8 @@ select.in{appearance:none;-webkit-appearance:none;
 .tag.ok{background:var(--ok-soft);color:var(--ok-ink)}
 .tag.warn{background:var(--warn-soft);color:var(--warn-ink)}
 .tag.off{background:var(--bad-soft);color:var(--bad-ink)}
+.tag.done{background:var(--bg);color:var(--ink-2);box-shadow:inset 0 0 0 .5px var(--line-2)}
+.act-btn.danger{background:var(--bad-soft);color:var(--bad-ink)}
 .badge{display:inline-flex;align-items:center;justify-content:center;min-width:18px;height:18px;padding:0 5px;
   border-radius:var(--radius-pill);background:var(--bad);color:#fff;font-size:var(--fs-micro);font-weight:700;line-height:1}
 .note{font-size:var(--fs-sub);border-radius:var(--radius-sm);padding:9px 12px;margin-top:12px;line-height:1.5}
@@ -195,8 +197,8 @@ select.in{appearance:none;-webkit-appearance:none;
 
 /* ---------- 分段切换 ---------- */
 .seg{display:flex;background:var(--card);border-radius:var(--radius-sm);padding:3px;box-shadow:var(--shadow),var(--card-ring);margin-bottom:14px}
-.seg button{flex:1;border:0;background:none;color:var(--ink-2);font-size:var(--fs-sm);min-height:38px;
-  border-radius:8px;padding:6px 4px;white-space:nowrap;transition:background-color 160ms ease,color 160ms ease}
+.seg button{flex:1;border:0;background:none;color:var(--ink-2);font-size:var(--fs-sub);min-height:38px;
+  border-radius:8px;padding:6px 2px;white-space:nowrap;transition:background-color 160ms ease,color 160ms ease}
 .seg button.on{background:var(--bg);color:var(--ink);font-weight:600}
 .seg-n{font-size:var(--fs-micro);font-variant-numeric:tabular-nums;color:var(--ink-2);font-weight:500}
 
@@ -347,6 +349,7 @@ select.in{appearance:none;-webkit-appearance:none;
 .ap-acts{display:flex;gap:10px;margin-top:12px}
 .ap-acts .btn{flex:1}
 .ap-status{display:flex;align-items:center;gap:8px;margin-top:12px;padding-top:10px;border-top:.5px solid var(--line);font-size:var(--fs-sub);color:var(--ink-2);flex-wrap:wrap}
+.ap-approver{margin-left:auto;color:var(--ink);white-space:nowrap}
 
 /* ---------- 头像 ---------- */
 .avatar{width:44px;height:44px;flex:none;border-radius:50%;background:var(--sky-soft);color:var(--blue-2);

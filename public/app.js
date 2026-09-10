@@ -25,7 +25,7 @@ const CATEGORIES = [
   { k: "办公用品", c: "#7657D1", ic: "pen" },
   { k: "其他", c: "#64748B", ic: "dots" }
 ];
-const STATUS = { pending: ["待审批", "warn"], approved: ["已通过", "ok"], rejected: ["已驳回", "off"] };
+const STATUS = { pending: ["待审批", "warn"], approved: ["已通过", "ok"], rejected: ["已驳回", "off"], settled: ["已报销", "done"] };
 const OK_TYPES = /^(image\/(jpeg|png|webp|gif|heic|heif)|application\/pdf)$/;
 
 const lsGet = k => { try { return localStorage.getItem(k); } catch (e) { return null; } };
@@ -34,7 +34,7 @@ const lsSet = (k, v) => { try { if (v === null) localStorage.removeItem(k); else
 /* ================= 状态 ================= */
 let state = {
   token: lsGet(TOKEN_KEY),
-  me: null, counts: { toApprove: 0, unread: 0 }, canStats: false,
+  me: null, counts: { toApprove: 0, unread: 0 }, canStats: false, canApprove: false,
   mine: null, mineFilter: "all",
   approvals: { tab: "pending", list: null },
   stats: { month: "", data: null, open: {} }, settlements: null,
@@ -168,9 +168,9 @@ async function api(method, path, body) {
   let r;
   try { r = await fetch("/api" + path, opts); }
   catch (e) { throw { error: "网络不通，请稍后再试", network: true }; }
-  if (r.status === 401 && state.token) { A.forceLogout(); throw { error: "登录已失效，请重新登录" }; }
+  if (r.status === 401 && state.token) { A.forceLogout(); throw { error: "登录已失效，请重新登录", status: 401 }; }
   let j = null; try { j = await r.json(); } catch (e) { }
-  if (!r.ok) throw (j || { error: "请求失败" });
+  if (!r.ok) throw Object.assign(j || { error: "请求失败" }, { status: r.status });
   return j;
 }
 // 带上传进度的提交（发票照片多、4G 网慢时，按钮上显示百分比，免得以为卡死）
@@ -320,7 +320,8 @@ function go(v, id) {
   setRoute(v, id);
 }
 function setRoute(v, id) {
-  if (v === "stats" && !state.canStats) v = "home";
+  // 审批、统计只有审批人（管理员）能进；普通员工连入口都没有，直接打地址也回首页
+  if ((v === "stats" || v === "approve") && !state.canApprove) v = "home";
   route = { v, id: id || null };
   if (v === "claim" && (!state.claim || state.claim.id !== id)) state.claim = null;
   lightbox = null; renderLightbox();
@@ -359,13 +360,13 @@ async function loadView(v) {
     const res = await Promise.all([api("GET", "/stats?month=" + month), api("GET", "/settlements")]);
     if (state.stats.month === month) { state.stats.data = res[0]; state.settlements = res[1].list; }
   } else if (v === "claim") {
-    try { state.claim = (await api("GET", "/claims/" + route.id)).claim; }
-    catch (e) { if (e && e.network) throw e; state.claim = { id: route.id, missing: true }; }
+    // 先记下要看的是哪张：请求回来时如果已经切到别的单了，就丢掉这个结果，免得显示张冠李戴
+    const id = route.id;
+    let c;
+    try { c = (await api("GET", "/claims/" + id)).claim; }
+    catch (e) { if (e && e.network) throw e; c = { id, missing: true }; }
+    if (route.v === "claim" && route.id === id) state.claim = c;
   } else if (v === "form") {
-    if (!state.approvers || Date.now() - state.approversAt > 300000) {
-      const r = await api("GET", "/approvers");
-      state.approvers = r.list; state.lastApproverId = r.lastApproverId; state.approversAt = Date.now();
-    }
     if (!state.form) state.form = newForm();
   } else if (v === "notifs") {
     state.notifs = (await api("GET", "/notifications")).list;
@@ -403,23 +404,24 @@ function bellHtml() {
   return `<button class="icon-btn nav-bell" onclick="go('notifs')" aria-label="通知">${icon("bell")}${n ? `<span class="badge">${cap99(n)}</span>` : ""}</button>`;
 }
 function tabbarHtml() {
-  // 中间是凸起的「记一笔」，两边各放两个：有统计权限的放「统计」，没有的放「通知」，保持左右对称
-  const tabs = [["home", "报销", "receipt"], ["approve", "审批", "approve"],
-    state.canStats ? ["stats", "统计", "stats"] : ["notifs", "通知", "bell"], ["mine", "我的", "mine"]];
+  // 中间是凸起的「记一笔」，两边对称：审批人（管理员）是 报销 审批 ＋ 统计 我的；普通员工只有 报销 ＋ 我的
+  const tabs = state.canApprove
+    ? [["home", "报销", "receipt"], ["approve", "审批", "approve"], ["stats", "统计", "stats"], ["mine", "我的", "mine"]]
+    : [["home", "报销", "receipt"], ["mine", "我的", "mine"]];
   const html = tabs.map(t => {
     const v = t[0];
     const badge = v === "approve" && state.counts.toApprove ? `<span class="badge">${cap99(state.counts.toApprove)}</span>`
       : v === "mine" && state.counts.unread ? `<span class="dot"></span>` : "";
     return `<button class="tab ${route.v === v ? "on" : ""}" onclick="go('${v}')"><span class="ti">${icon(t[2])}${badge}</span><span>${t[1]}</span></button>`;
   });
-  html.splice(2, 0, `<button class="tab-add" onclick="A.newClaim()" aria-label="记一笔"><span>${icon("plus")}</span></button>`);
+  html.splice(tabs.length / 2, 0, `<button class="tab-add" onclick="A.newClaim()" aria-label="记一笔"><span>${icon("plus")}</span></button>`);
   return `<nav class="tabbar">${html.join("")}</nav>`;
 }
 // 电脑端左侧边栏（≥1024px 才显示，CSS 控制）
 function sidebarHtml() {
   const m = me();
-  const items = [["home", "我的报销", "receipt"], ["approve", "审批", "approve"]];
-  if (state.canStats) items.push(["stats", "月底统计", "stats"]);
+  const items = [["home", "我的报销", "receipt"]];
+  if (state.canApprove) items.push(["approve", "审批", "approve"], ["stats", "月底统计", "stats"]);
   items.push(["notifs", "通知", "bell"], ["mine", "我的", "mine"]);
   const active = (TOP_VIEWS.indexOf(route.v) >= 0 || route.v === "notifs") ? route.v : ((backStack[0] || {}).v || "home");
   return `<nav class="dsidebar">
@@ -464,7 +466,6 @@ function vLogin() {
           onkeydown="if(event.key==='Enter')A.login()"></label>
     </div>
     <button class="btn block login-btn" id="lg-btn" onclick="A.login()">登 录</button>
-    <p class="login-note">账号和「跟单系统」通用</p>
     ${installBtn}
   </div></div>`;
 }
@@ -493,7 +494,7 @@ function claimRowHtml(c, opts) {
   opts = opts || {};
   const st = STATUS[c.status] || ["", ""];
   const head = opts.showUser ? `${c.userName} · ${c.category}` : c.category;
-  const sub = [fmtDate(c.spentOn), c.reason || (opts.showUser ? "" : "审批人 " + c.approverName)].filter(Boolean).join(" · ");
+  const sub = [fmtDate(c.spentOn), c.reason || (opts.showUser ? "" : c.status === "pending" ? "等待管理员审批" : c.approverName)].filter(Boolean).join(" · ");
   return `<button class="claim-row ${c.status}" onclick="A.openClaim('${c.id}')">
     <span class="cat-ic" style="${catStyle(c.category)}">${icon(catOf(c.category).ic)}</span>
     <span class="cr-main"><span class="cr-title"><span class="cr-title-t">${esc(head)}</span>${c.files.length ? `<span class="cr-att">${icon("image")}${c.files.length}</span>` : ""}</span>
@@ -517,41 +518,33 @@ function vHome() {
   const inMonth = list.filter(c => c.spentOn.slice(0, 7) === month && c.status !== "rejected");
   const apprM = sumOf(inMonth.filter(c => c.status === "approved"));
   const pendM = sumOf(inMonth.filter(c => c.status === "pending"));
-  const waiting = sumOf(list.filter(c => c.status === "approved"));   // 已通过、还没结清 = 等着到账的钱
-  const counts = { all: list.length, pending: 0, approved: 0, rejected: 0 };
+  const setM = sumOf(inMonth.filter(c => c.status === "settled"));
+  const waiting = sumOf(list.filter(c => c.status === "approved"));   // 已通过、还没报销 = 等着到账的钱
+  const counts = { all: list.length, pending: 0, approved: 0, settled: 0, rejected: 0 };
   list.forEach(c => { counts[c.status]++; });
   const f = state.mineFilter;
   const shown = f === "all" ? list : list.filter(c => c.status === f);
   const hero = `<section class="hero">
     <div class="hero-label">本月报销 · ${+month.slice(5)}月</div>
-    ${moneyHtml(apprM + pendM, "xl")}
-    <div class="hero-sub"><span>已通过 <b>${money(apprM)}</b></span><span>待审批 <b>${money(pendM)}</b></span></div>
-    <div class="hero-foot"><span class="hero-note">${waiting ? `待到账 <b>${money(waiting)}</b>` : "报销结清后记录会自动清空"}</span>
+    ${moneyHtml(apprM + pendM + setM, "xl")}
+    <div class="hero-sub">${setM ? `<span>已报销 <b>${money(setM)}</b></span>` : ""}<span>已通过 <b>${money(apprM)}</b></span><span>待审批 <b>${money(pendM)}</b></span></div>
+    <div class="hero-foot"><span class="hero-note">${waiting ? `待到账 <b>${money(waiting)}</b>` : "审批通过后，月底统一报销"}</span>
       <button class="hero-btn" onclick="A.newClaim()">${icon("plus")}记一笔</button></div>
   </section>`;
   if (!list.length) return pushTipHtml() + hero + emptyHtml("receipt", "还没有报销记录", "点「记一笔」，填金额、拍发票，提交给审批人");
-  const seg = `<div class="seg">${[["all", "全部"], ["pending", "待审批"], ["approved", "已通过"], ["rejected", "已驳回"]].map(t =>
+  const seg = `<div class="seg">${[["all", "全部"], ["pending", "待审批"], ["approved", "已通过"], ["settled", "已报销"], ["rejected", "已驳回"]].map(t =>
     `<button class="${f === t[0] ? "on" : ""}" onclick="A.mineFilter('${t[0]}')">${t[1]}${counts[t[0]] ? ` <span class="seg-n">${counts[t[0]]}</span>` : ""}</button>`).join("")}</div>`;
   const body = shown.length ? groupByMonth(shown).map(g => `<section class="group">
       <div class="group-title">${fmtMonth(g.month)}<span class="right">${money(sumOf(g.items.filter(c => c.status !== "rejected")))}</span></div>
       <div class="card">${g.items.map(c => claimRowHtml(c)).join("")}</div></section>`).join("")
-    : emptyHtml("receipt", "没有" + ({ pending: "待审批", approved: "已通过", rejected: "被驳回" }[f] || "") + "的报销");
+    : emptyHtml("receipt", "没有" + ({ pending: "待审批", approved: "已通过", settled: "已报销", rejected: "被驳回" }[f] || "") + "的报销");
   return pushTipHtml() + hero + seg + body;
 }
 
 /* ================= 记一笔 / 修改 ================= */
+// 审批人是固定职位（暂时只有管理员），提交时不用选
 function newForm() {
-  const list = state.approvers || [];
-  const last = list.some(x => x.id === state.lastApproverId) ? state.lastApproverId : "";
-  return { id: null, category: "", amount: "", spentOn: todayStr(), reason: "", approverId: last, keep: [], added: [] };
-}
-function approverSelectHtml(cur) {
-  const list = state.approvers || [];
-  const opt = x => `<option value="${esc(x.id)}" ${x.id === cur ? "selected" : ""}>${x.self ? "自己（直接通过）" : esc(x.name) + (x.roleLabel ? " · " + esc(x.roleLabel) : "")}</option>`;
-  const mgr = list.filter(x => x.isManager), rest = list.filter(x => !x.isManager);
-  return `<select class="in" id="f-approver"><option value="">请选择审批人</option>
-    ${mgr.length ? `<optgroup label="管理员 / 主管">${mgr.map(opt).join("")}</optgroup>` : ""}
-    ${rest.length ? `<optgroup label="其他同事">${rest.map(opt).join("")}</optgroup>` : ""}</select>`;
+  return { id: null, category: "", amount: "", spentOn: todayStr(), reason: "", keep: [], added: [] };
 }
 function formFiles() {
   const f = state.form;
@@ -569,7 +562,7 @@ function formPhotosInner() {
 }
 function vForm() {
   const f = state.form;
-  if (!f || !state.approvers) return loadingHtml();
+  if (!f) return loadingHtml();
   const n = f.keep.length + f.added.length;
   return `<div class="form-wrap">
     <section class="card amount-card">
@@ -583,7 +576,6 @@ function vForm() {
       <div class="field"><span>发生日期</span>${dateFieldHtml("f-date", f.spentOn)}</div>
       <label class="field"><span>事由 / 描述</span>
         <textarea class="in" id="f-reason" rows="2" maxlength="500" placeholder="例如：去惠锦一厂送货；刀子 3 把、机油 1 桶">${esc(f.reason)}</textarea></label>
-      <label class="field"><span>审批人</span>${approverSelectHtml(f.approverId)}</label>
     </div></section>
     <section class="group"><div class="group-title">发票 / 凭证<span class="right" id="f-count">${n ? n + " 个文件" : "张数不限"}</span></div>
       <div class="card card-pad drop-zone" id="f-drop">
@@ -670,11 +662,12 @@ function vClaim() {
       ${c.reason ? `<div class="dh-reason">${esc(c.reason)}</div>` : `<div class="dh-reason muted">没有填写事由</div>`}
       ${c.status === "rejected" ? `<div class="note bad">${esc(c.approverName)} 驳回了${c.rejectReason ? "：" + esc(c.rejectReason) : ""}</div>` : ""}
       ${c.status === "approved" ? `<div class="note ok">${esc(c.approverName)} 已通过，等月底统一报销</div>` : ""}
+      ${c.status === "settled" ? `<div class="note info">已报销${c.settledAt ? "（" + fmtStamp(c.settledAt) + "）" : ""}</div>` : ""}
     </section>
     <section class="group"><div class="group-title">发票 / 凭证<span class="right">${c.files.length} 个文件</span></div>
       <div class="card card-pad">${c.files.length ? `<div class="photos-grid lg">${thumbsHtml(c.files)}</div>` : `<span class="muted">没有附发票</span>`}</div></section>
     <section class="group"><div class="card">
-      ${kv("报销人", esc(c.userName))}${kv("审批人", esc(c.approverName))}${kv("发生日期", fmtDateFull(c.spentOn))}
+      ${kv("报销人", esc(c.userName))}${kv("审批人", c.approverName ? esc(c.approverName) : "等待管理员审批")}${kv("发生日期", fmtDateFull(c.spentOn))}
       ${kv("提交时间", fmtStamp(c.createdAt))}${c.decidedAt ? kv(c.status === "rejected" ? "驳回时间" : "审批时间", fmtStamp(c.decidedAt)) : ""}
     </div></section>
     ${claimActionsHtml(c)}
@@ -686,7 +679,8 @@ function apCardHtml(c) {
   const st = STATUS[c.status];
   const acts = c.status === "pending"
     ? `<div class="ap-acts"><button class="btn ghost danger" onclick="A.reject('${c.id}')">驳回</button><button class="btn" onclick="A.approve('${c.id}')">${icon("check")}通过</button></div>`
-    : `<div class="ap-status"><span class="tag ${st[1]}">${st[0]}</span><span>${fmtTime(c.decidedAt)}${c.rejectReason ? " · " + esc(c.rejectReason) : ""}</span></div>`;
+    : `<div class="ap-status"><span class="tag ${st[1]}">${st[0]}</span><span>${fmtTime(c.decidedAt)}${c.rejectReason ? " · " + esc(c.rejectReason) : ""}</span>
+        ${c.approverName ? `<span class="ap-approver">审批人 ${esc(c.approverName)}</span>` : ""}</div>`;
   return `<article class="card ap-card">
     <div class="ap-head" onclick="A.openClaim('${c.id}')"><span class="avatar sm">${esc(initials(c.userName))}</span>
       <div class="ap-who"><div class="ap-name">${esc(c.userName)}</div><div class="ap-time">${fmtTime(c.createdAt)}提交</div></div>
@@ -737,7 +731,7 @@ function personHtml(p) {
         <tbody>${rows}<tr class="sum"><td colspan="4">汇总</td><td class="r">${money(p.amount)}</td><td></td></tr></tbody>
       </table></div>
       <div class="p-acts"><span class="p-total">小计 <b>${money(p.amount)}</b></span>
-        <button class="btn mini" data-uid="${esc(p.userId)}" onclick="A.settle(this.getAttribute('data-uid'))">${icon("download")}${esc(p.userName)} 已报销</button></div>
+        <button class="btn mini" data-uid="${esc(p.userId)}" onclick="A.settle(this.getAttribute('data-uid'))">${icon("check")}${esc(p.userName)} 已报销</button></div>
     </div>` : ""}
   </div>`;
 }
@@ -755,8 +749,8 @@ function vStats() {
     <div class="stat-sub">${d.count} 笔 · ${d.people.length} 人${d.scope === "mine" ? " · 只含你审批通过的" : ""}</div>
     ${d.count ? catBarHtml(d.byCategory, d.total, "catbar") + legend : ""}
     ${d.pending.count ? `<div class="note warn">另有 ${d.pending.count} 笔待审批（${money(d.pending.amount)}）还没算进来</div>` : ""}
-    ${d.count ? `<div class="stat-acts"><button class="btn" onclick="A.settle('')">${icon("download")}全部已报销</button>
-      <span class="stat-hint">先导出 Excel 明细和发票，确认后清空</span></div>` : ""}
+    ${d.count ? `<div class="stat-acts"><button class="btn" onclick="A.settle('')">${icon("check")}全部已报销</button>
+      <button class="btn ghost" onclick="A.exportStats()">${icon("download")}导出明细</button></div>` : ""}
   </section>`;
   const people = d.people.length
     ? `<section class="group"><div class="group-title">按报销人<span class="right">点开看明细</span></div>
@@ -767,9 +761,11 @@ function vStats() {
 function settlementsHtml() {
   const l = state.settlements || [];
   if (!l.length) return "";
-  return `<section class="group"><div class="group-title">最近结清记录</div><div class="card">${l.map(x => `<div class="row-item">
-    <div class="row-main"><div class="row-label">${esc(x.payees)}</div><div class="row-sub">${fmtStamp(x.createdAt)} · ${x.count} 笔 · ${esc(x.by)} 结清</div></div>
-    <div class="row-value num">${money(x.amount)}</div></div>`).join("")}</div></section>`;
+  return `<section class="group"><div class="group-title">结清记录</div><div class="card">${l.map(x => `<div class="row-item">
+    <div class="row-main"><div class="row-label">${esc(x.payees)}</div>
+      <div class="row-sub">${fmtStamp(x.createdAt)} · ${x.count} 笔 · ${esc(x.by)} 确认${x.kept ? ` · 还保留着 ${x.kept} 笔记录` : ""}</div></div>
+    <div class="row-value num">${money(x.amount)}</div>
+    ${x.kept ? `<button class="act-btn danger" onclick="A.purgeSettlement('${x.id}')">删除记录</button>` : ""}</div>`).join("")}</div></section>`;
 }
 function fileNameFromDisposition(h) {
   const m = /filename\*=UTF-8''([^;]+)/i.exec(h || "");
@@ -848,12 +844,12 @@ async function refreshPushState() {
 }
 
 /* ================= 轮询角标 ================= */
-function applyMe(r) { state.me = r.user; state.counts = r.counts; state.canStats = r.canStats; }
+function applyMe(r) { state.me = r.user; state.counts = r.counts; state.canStats = r.canStats; state.canApprove = !!r.canApprove; }
 async function refreshCounts() {
   if (!state.token || document.hidden) return;
   try {
     const r = await api("GET", "/me");
-    const changed = r.counts.toApprove !== state.counts.toApprove || r.counts.unread !== state.counts.unread || r.canStats !== state.canStats;
+    const changed = r.counts.toApprove !== state.counts.toApprove || r.counts.unread !== state.counts.unread || !!r.canApprove !== state.canApprove;
     applyMe(r);
     if (!changed || modalState) return;
     if (route.v === "approve" && state.approvals.tab === "pending") await loadView("approve").catch(() => { });
@@ -888,12 +884,23 @@ const A = {
     modal({ title: "退出登录？", body: "下次需要重新输入手机号和密码。", danger: true, okText: "退出", onOk: () => A.forceLogout() });
   },
   forceLogout() {
+    // 退出时把这台设备的推送订阅也退掉，免得换人登录后这台手机还收到上一个人的通知
+    if (state.token && pushSupported()) {
+      const tok = state.token;
+      navigator.serviceWorker.getRegistration().then(reg => reg && reg.pushManager.getSubscription()).then(sub => {
+        if (!sub) return;
+        fetch("/api/push/unsubscribe", { method: "POST", headers: { Authorization: "Bearer " + tok, "Content-Type": "application/json" },
+          body: JSON.stringify({ endpoint: sub.endpoint }) }).catch(() => { });
+        return sub.unsubscribe();
+      }).catch(() => { });
+    }
+    state.pushOn = false;
     stopPoll(); dropForm();
     state.token = null; state.me = null;
     state.mine = state.approvers = state.notifs = state.claim = state.settlements = null;
     state.approvals = { tab: "pending", list: null };
     state.stats = { month: "", data: null, open: {} };
-    state.counts = { toApprove: 0, unread: 0 }; state.canStats = false; state.lastExport = null;
+    state.counts = { toApprove: 0, unread: 0 }; state.canStats = false; state.canApprove = false; state.lastExport = null;
     lsSet(TOKEN_KEY, null);
     backStack = []; route = { v: "home", id: null };
     closeModal(); lightbox = null; renderLightbox();
@@ -903,17 +910,29 @@ const A = {
   /* ---- 首页 ---- */
   mineFilter(k) { state.mineFilter = k; render(); },
   hideTip() { lsSet(PUSH_TIP_KEY, "1"); render(); },
+  // 在已经加载过的各个列表里找这张单（详情页秒开；审批/报销时取它的版本号）
+  findClaim(id) {
+    const pools = [state.claim ? [state.claim] : null, state.mine, state.approvals.list]
+      .concat(state.stats.data ? state.stats.data.people.map(p => p.claims) : []);
+    for (const l of pools) {
+      if (!l) continue;
+      const hit = l.find(c => c && c.id === id && !c.missing);
+      if (hit) return hit;
+    }
+    return null;
+  },
   openClaim(id) {
-    const pools = [state.mine, state.approvals.list].concat(state.stats.data ? state.stats.data.people.map(p => p.claims) : []);
-    let hit = null;
-    pools.forEach(l => { if (!hit && l) hit = l.find(c => c.id === id) || null; });
-    state.claim = hit;
+    state.claim = A.findClaim(id);
     go("claim", id);
   },
 
   /* ---- 记一笔 ---- */
   newClaim() {
-    if (route.v === "form" && state.form && !state.form.id) return;
+    if (route.v === "form") {
+      if (state.form && !state.form.id) return;
+      // 正在修改别的单时点「记一笔」：原地换成新表单，不再多压一层返回栈
+      dropForm(); setRoute("form"); return;
+    }
     dropForm();
     go("form");
   },
@@ -922,7 +941,7 @@ const A = {
     dropForm();
     state.form = {
       id: c.id, category: c.category, amount: (c.amount / 100).toFixed(2).replace(/\.00$/, ""),
-      spentOn: c.spentOn, reason: c.reason, approverId: c.approverId, keep: c.files.slice(), added: []
+      spentOn: c.spentOn, reason: c.reason, keep: c.files.slice(), added: []
     };
     go("form", c.id);
   },
@@ -931,11 +950,11 @@ const A = {
     if ($("f-amount")) f.amount = $("f-amount").value.trim();
     if ($("f-date")) f.spentOn = $("f-date").value;
     if ($("f-reason")) f.reason = $("f-reason").value;
-    if ($("f-approver")) f.approverId = $("f-approver").value;
   },
   amountInput(el) {
-    // 只留数字和一个小数点、最多两位小数；中文输入法的句号也当小数点
-    let v = el.value.replace(/。/g, ".").replace(/[^\d.]/g, "");
+    // 只留数字和一个小数点、最多两位小数。全角数字转半角；中文句号、全角点、逗号都当小数点
+    let v = el.value.replace(/[０-９]/g, ch => String.fromCharCode(ch.charCodeAt(0) - 0xFEE0))
+      .replace(/[。．，,]/g, ".").replace(/[^\d.]/g, "");
     const i = v.indexOf(".");
     if (i >= 0) v = v.slice(0, i + 1) + v.slice(i + 1).replace(/\./g, "").slice(0, 2);
     if (v.charAt(0) === ".") v = "0" + v;
@@ -979,31 +998,31 @@ const A = {
     refreshPhotos();
   },
   async submitForm() {
-    const f = state.form; if (!f) return;
+    const f = state.form;
+    if (!f || f.submitting) return;          // 上传途中再按 Ctrl+Enter / 连点，不能提交出两张一样的单
     A.syncForm();
     const amountEl = $("f-amount");
     if (!/^\d+(\.\d{1,2})?$/.test(f.amount) || Number(f.amount) <= 0) { toast("请填写金额"); if (amountEl) amountEl.focus(); return; }
     if (!f.category) return toast("请选择类别");
     if (!f.spentOn) return toast("请选择日期");
-    if (!f.approverId) return toast("请选择审批人");
     const fd = new FormData();
     fd.append("category", f.category);
     fd.append("amount", f.amount);
     fd.append("spentOn", f.spentOn);
     fd.append("reason", f.reason || "");
-    fd.append("approverId", f.approverId);
     if (f.id) fd.append("keepFiles", JSON.stringify(f.keep.map(x => x.id)));
     f.added.forEach(x => fd.append("files", x.blob, x.name));
     const btn = $("f-submit");
+    f.submitting = true;
     if (btn) { btn.disabled = true; btn.textContent = f.added.length ? "上传中 0%" : "提交中…"; }
     try {
       const r = await apiUpload(f.id ? "PUT" : "POST", f.id ? "/claims/" + f.id : "/claims", fd,
         p => { if (btn) btn.textContent = p >= 1 ? "保存中…" : `上传中 ${Math.round(p * 100)}%`; });
-      toast(r.claim.status === "approved" ? "已记录（直接通过）" : `已提交给 ${r.claim.approverName} 审批`);
-      state.lastApproverId = r.claim.approverId;
+      toast(r.claim.status === "approved" ? "已记录（直接通过）" : "已提交，等待管理员审批");
       if (f.id) state.claim = r.claim;
       goBack();
     } catch (e) {
+      f.submitting = false;
       if (btn) { btn.disabled = false; btn.textContent = submitLabel(); }
       toast(errMsg(e, "提交失败"));
     }
@@ -1017,15 +1036,21 @@ const A = {
 
   /* ---- 审批 ---- */
   apTab(t) { if (state.approvals.tab === t) return; state.approvals = { tab: t, list: null }; render(); loadView("approve").then(render).catch(e => toast(errMsg(e))); },
-  async afterDecision(id) {
+  // stale=true：服务端说单子刚被改过，整页重新拉最新的，别从列表里拿掉
+  async afterDecision(id, stale) {
     if (route.v === "claim") await loadView("claim").catch(() => { });
-    if (state.approvals.list) state.approvals.list = state.approvals.list.filter(c => c.id !== id || state.approvals.tab === "done");
-    if (route.v === "approve" && state.approvals.tab === "done") await loadView("approve").catch(() => { });
+    if (route.v === "approve" && (stale || state.approvals.tab === "done")) await loadView("approve").catch(() => { });
+    else if (state.approvals.list && !stale) state.approvals.list = state.approvals.list.filter(c => c.id !== id);
     render(); refreshCounts();
   },
   async approve(id) {
-    try { await api("POST", `/claims/${id}/approve`); }
-    catch (e) { return toast(errMsg(e)); }
+    const c = A.findClaim(id);
+    try { await api("POST", `/claims/${id}/approve`, { version: c ? c.version : 0 }); }
+    catch (e) {
+      toast(errMsg(e));
+      if (e && e.status === 409) await A.afterDecision(id, true);
+      return;
+    }
     toast("已通过");
     await A.afterDecision(id);
   },
@@ -1045,34 +1070,78 @@ const A = {
     modal({
       title: `全部通过 ${l.length} 笔？`, body: `合计 ${money(sumOf(l))}。建议先点开看过发票再批。`, okText: "全部通过",
       onOk: async () => {
-        const r = await api("POST", "/claims/approve-batch", { ids: l.map(c => c.id) });
-        toast(`已通过 ${r.count} 笔`);
+        const r = await api("POST", "/claims/approve-batch", { items: l.map(c => ({ id: c.id, version: c.version })) });
+        toast(r.skipped && r.skipped.length ? `已通过 ${r.count} 笔；另有 ${r.skipped.length} 笔刚被修改过，请重新查看` : `已通过 ${r.count} 笔`);
         await loadView("approve").catch(() => { }); render(); refreshCounts();
       }
     });
   },
 
   /* ---- 统计 / 已报销 ---- */
-  statsMonth(m) { state.stats.month = m; state.stats.open = {}; render(); loadView("stats").then(render).catch(e => toast(errMsg(e))); },
+  // 切月份时先清掉旧数据显示加载中：不然网慢时标题已经是「8月」、下面还是全部月份的单子，点「已报销」会报错范围
+  statsMonth(m) { state.stats.month = m; state.stats.data = null; state.stats.open = {}; render(); loadView("stats").then(render).catch(e => toast(errMsg(e))); },
   togglePerson(uid) { state.stats.open[uid] = !state.stats.open[uid]; render(); },
   settle(userId) {
     const d = state.stats.data; if (!d) return;
     const people = userId ? d.people.filter(p => p.userId === userId) : d.people;
     const claims = people.reduce((a, p) => a.concat(p.claims), []);
     if (!claims.length) return;
-    const ids = claims.map(c => c.id), amount = sumOf(claims);
+    const amount = sumOf(claims);
     const who = userId ? people[0].userName : `${people.length} 人`;
     const nFiles = claims.reduce((s, c) => s + c.files.length, 0);
     modal({
-      title: userId ? `${who} · 已报销` : "全部已报销",
-      html: `<div class="settle-box">${moneyHtml(amount, "lg")}<div class="settle-sub">${esc(who)} · ${claims.length} 笔 · ${nFiles} 个发票文件</div></div>
-        <ol class="settle-steps"><li>先导出 Excel 明细和发票图片（一个 zip 压缩包）</li><li>保存好文件后，再确认清空系统里的这些记录</li></ol>`,
-      okText: "导出",
-      onOk: () => A.exportAndConfirm(ids, amount, who)
+      title: userId ? `确认 ${who} 已报销？` : "确认全部已报销？",
+      html: `<div class="settle-box">${moneyHtml(amount, "lg")}<div class="settle-sub">${esc(who)} · ${claims.length} 笔 · ${nFiles} 个发票文件</div></div>`,
+      okText: "已报销",
+      onOk: async () => {
+        let r;
+        // 带上页面上每张单的版本号：确认期间有单子被改过/被别人报销了，服务端会整批拒绝
+        try { r = await api("POST", "/settle", { items: claims.map(c => ({ id: c.id, version: c.version })) }); }
+        catch (e) {
+          if (e && e.status === 409) { toast(errMsg(e)); state.stats.open = {}; await loadView("stats").catch(() => { }); render(); return; }
+          throw e;
+        }
+        state.stats.open = {};
+        await loadView("stats").catch(() => { });
+        render(); refreshCounts();
+        A.askPurge(r);
+      }
     });
   },
-  async exportAndConfirm(ids, amount, who) {
-    toast("正在打包导出…", true);
+  // 报销确认之后再问要不要删记录：删了不占空间；保留的话标记为「已报销」，以后在结清记录里也能删
+  askPurge(r) {
+    modal({
+      title: `已报销 ${r.count} 笔，共 ${money(r.amount)}`,
+      html: `<div class="m-body">要把这 ${r.count} 笔记录${r.files ? `和 ${r.files} 个发票文件` : ""}从系统里删除吗？删除后无法恢复。<br>
+        选「保留」会标记为已报销，以后也可以在「结清记录」里再删。</div>`,
+      okText: "删除", danger: true, cancelText: "保留",
+      onOk: async () => {
+        const x = await api("POST", `/settlements/${r.id}/purge`);
+        toast(`已删除 ${x.count} 笔记录`);
+        await loadView("stats").catch(() => { }); render();
+      },
+      onCancel: () => toast("已保留，标记为已报销")
+    });
+  },
+  purgeSettlement(id) {
+    const s = (state.settlements || []).find(x => x.id === id);
+    if (!s) return;
+    modal({
+      title: "删除这批报销记录？", body: `${s.payees} · ${s.kept} 笔记录连同发票文件一起删除，删除后无法恢复。`,
+      danger: true, okText: "删除",
+      onOk: async () => {
+        const x = await api("POST", `/settlements/${id}/purge`);
+        toast(`已删除 ${x.count} 笔记录`);
+        await loadView("stats").catch(() => { }); render();
+      }
+    });
+  },
+  // 可选：把统计页当前显示的单子导出成 Excel + 发票图片（zip），不影响任何数据
+  async exportStats() {
+    const d = state.stats.data;
+    if (!d || !d.count) return;
+    const ids = d.people.reduce((a, p) => a.concat(p.claims.map(c => c.id)), []);
+    toast("正在导出…", true);
     let r;
     try {
       r = await fetch("/api/export", {
@@ -1080,38 +1149,15 @@ const A = {
         headers: { Authorization: "Bearer " + state.token, "Content-Type": "application/json" },
         body: JSON.stringify({ ids })
       });
-    } catch (e) { toast("网络不通，导出失败"); return false; }
+    } catch (e) { return toast("网络不通，导出失败"); }
     if (!r.ok) {
       let j = null; try { j = await r.json(); } catch (e) { }
-      toast((j && j.error) || "导出失败"); return false;
+      return toast((j && j.error) || "导出失败");
     }
     const blob = await r.blob();
-    const name = fileNameFromDisposition(r.headers.get("Content-Disposition")) || "报销导出.zip";
-    toast("导出完成");
-    state.lastExport = { ids, amount, who, blob, name };
-    const saved = await saveBlob(blob, name);
-    A.confirmSettle(saved);
-  },
-  confirmSettle(saved) {
-    const x = state.lastExport; if (!x) return;
-    modal({
-      title: "确认已报销并清空？", sticky: true,
-      html: `<div>${saved ? "已导出文件：" : "文件还没保存下来："}<br><span class="fname">${esc(x.name)}</span></div>
-        <button type="button" class="link-btn" onclick="A.resave()">${icon("download")}${saved ? "没保存成功？重新保存" : "保存文件"}</button>
-        <div class="note bad">确认后，这 ${x.ids.length} 笔（${money(x.amount)}）的记录和发票图片会从系统删除，无法恢复。</div>`,
-      okText: "已报销，清空", danger: true, cancelText: "先不清空",
-      onOk: () => A.doSettle()
-    });
-  },
-  async resave() { const x = state.lastExport; if (x) await saveBlob(x.blob, x.name); },
-  async doSettle() {
-    const x = state.lastExport; if (!x) return;
-    const r = await api("POST", "/settle", { ids: x.ids });
-    state.lastExport = null;
-    toast(`已结清 ${r.count} 笔，共 ${money(r.amount)}`);
-    state.stats.open = {};
-    await loadView("stats").catch(() => { });
-    render(); refreshCounts();
+    const name = fileNameFromDisposition(r.headers.get("Content-Disposition")) || "报销明细.zip";
+    const ok = await saveBlob(blob, name);
+    toast(ok ? "已导出" : "没有保存");
   },
 
   /* ---- 通知 ---- */

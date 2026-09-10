@@ -59,9 +59,9 @@ const OWN = [   // 每个管理员/主管自己的几笔
 function seed(imgDir) {
   const act = users.active();
   if (!act.length) throw new Error("跟单系统里没有在职员工");
-  const managers = act.filter(A.isManager);
+  const managers = act.filter(A.isApprover);
   const approvers = managers.length ? managers : [act[0]];
-  const staff = act.filter((u) => !A.isManager(u));
+  const staff = act.filter((u) => !A.isApprover(u));
   const submitters = staff.length ? staff : act;
   const imgs = {};
   if (imgDir && fs.existsSync(imgDir)) {
@@ -104,11 +104,15 @@ function seed(imgDir) {
       });
       db.prepare(`INSERT INTO claims(id,user_id,user_name,approver_id,approver_name,category,amount_cents,spent_on,reason,files,status,reject_reason,created_at,decided_at)
         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
-        .run(r.id, r.submitter.id, r.submitter.name, r.approver.id, r.approver.name, r.category, r.cents, r.spentOn,
-          r.reason, JSON.stringify(files), r.status, r.rejectReason, r.created, r.decided);
-      if (r.status === "pending" && r.submitter.id !== r.approver.id) {
-        db.prepare("INSERT INTO notifications(id,user_id,claim_id,text,created_at) VALUES(?,?,?,?,?)")
-          .run("demo_" + uid(), r.approver.id, r.id, `【测试】${r.submitter.name} 提交了报销：${r.category} ¥${(r.cents / 100).toFixed(2)}，等你审批`, r.created);
+        // 待审批的还没有审批人（提交给所有审批人），审批过的才记是谁批的
+        .run(r.id, r.submitter.id, r.submitter.name, r.status === "pending" ? "" : r.approver.id, r.status === "pending" ? "" : r.approver.name,
+          r.category, r.cents, r.spentOn, r.reason, JSON.stringify(files), r.status, r.rejectReason, r.created, r.decided);
+      if (r.status === "pending") {
+        for (const a of approvers) {
+          if (a.id === r.submitter.id) continue;
+          db.prepare("INSERT INTO notifications(id,user_id,claim_id,text,created_at) VALUES(?,?,?,?,?)")
+            .run("demo_" + uid(), a.id, r.id, `【测试】${r.submitter.name} 提交了报销：${r.category} ¥${(r.cents / 100).toFixed(2)}，等待审批`, r.created);
+        }
       }
     }
     db.prepare("INSERT INTO settlements(id,settled_by,settled_by_name,payees,claim_count,amount_cents,created_at) VALUES(?,?,?,?,?,?,?)")

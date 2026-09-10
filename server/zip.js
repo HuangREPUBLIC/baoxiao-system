@@ -30,7 +30,8 @@ function dosDateTime(d) {
 
 /** entries: [{ name: "发票/张三/1.jpg", data: Buffer }] → zip 文件 Buffer */
 function createZip(entries) {
-  if (entries.length > 0xFFFF) throw new Error("文件太多，无法打包");
+  // 恰好 0xFFFF 在 zip 格式里表示"去看 ZIP64 扩展"，所以要从这里就拦住
+  if (entries.length >= 0xFFFF) throw new Error("文件太多，无法打包，请分人导出");
   const { time, date } = dosDateTime(new Date());
   const UTF8_FLAG = 0x0800;
   const parts = [], central = [];

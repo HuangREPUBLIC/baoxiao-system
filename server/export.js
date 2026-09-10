@@ -3,7 +3,7 @@
  * 月底导出：一个 zip，里面是
  *   报销明细_2026年8月.xlsx   —— 「汇总」页（每人笔数/金额/各类别金额 + 合计），外加每人一页明细
  *                               （日期 | 金额 | 类别 | 描述 | 审批人 | 发票文件），末行是「汇总」
- *   发票/张三/2026-08-01_车费_45.00元_1.jpg …… 所有发票照片按人分文件夹
+ *   发票/张三/2026-08-01_车费_45.00元_1-1.jpg …… 所有发票照片按人分文件夹
  * 明细页的列跟公司原来手工记的报销表一致（日期、金额、类别、描述、汇总）。
  */
 const fs = require("fs");
@@ -26,6 +26,17 @@ const filesOf = (r) => { try { return JSON.parse(r.files || "[]"); } catch (e) {
 // 文件/文件夹名里不能出现的字符
 const safeName = (s) => String(s || "").replace(/[\\/:*?"<>|\r\n\t]/g, "_").trim() || "未命名";
 
+// Excel 工作表名：≤31 字符、不能含 \/?*[]:、不能以单引号开头结尾、不能叫 History，
+// 而且不区分大小写地不能重名（SheetJS 允许 "Tom"/"tom" 并存，但 Excel 打开会报要修复）
+function sheetNameFor(name, used) {
+  let base = String(name || "").replace(/[\\/?*[\]:]/g, "_").replace(/^'+|'+$/g, "").trim().slice(0, 25);
+  if (!base || base.toLowerCase() === "history") base = "报销人";
+  let s = base;
+  for (let n = 2; used.has(s.toLowerCase()); n++) s = `${base}(${n})`;
+  used.add(s.toLowerCase());
+  return s;
+}
+
 function monthLabel(rows) {
   const months = [...new Set(rows.map((r) => r.spent_on.slice(0, 7)))].sort();
   const fmt = (m) => `${m.slice(0, 4)}年${+m.slice(5, 7)}月`;
@@ -41,10 +52,13 @@ function setCell(ws, addr, v, z) {
 function buildExport(rows) {
   const byUser = new Map();
   for (const r of rows) {
-    if (!byUser.has(r.user_id)) byUser.set(r.user_id, { name: r.user_name, claims: [] });
+    if (!byUser.has(r.user_id)) byUser.set(r.user_id, { id: r.user_id, name: r.user_name, claims: [] });
     byUser.get(r.user_id).claims.push(r);
   }
   const people = [...byUser.values()].sort((a, b) => a.name.localeCompare(b.name, "zh"));
+  // 两个不同的人同名时，发票文件夹后面带上账号尾号区分，免得解压时互相覆盖
+  const nameCount = {};
+  people.forEach((p) => { nameCount[p.name] = (nameCount[p.name] || 0) + 1; });
   const categories = [...new Set(rows.map((r) => r.category))];
   const totalCents = rows.reduce((s, r) => s + r.amount_cents, 0);
   const label = monthLabel(rows);
@@ -85,7 +99,7 @@ function buildExport(rows) {
     const claims = p.claims.slice().sort((a, b) => a.spent_on.localeCompare(b.spent_on) || a.created_at - b.created_at);
     const ws = {};
     ["日期", "金额", "类别", "描述", "审批人", "发票文件"].forEach((h, c) => setCell(ws, XLSX.utils.encode_cell({ r: 0, c }), h));
-    const folder = `发票/${safeName(p.name)}`;
+    const folder = `发票/${safeName(p.name)}${nameCount[p.name] > 1 ? "_" + safeName(p.id).slice(-4) : ""}`;
     claims.forEach((x, i) => {
       const r = i + 1;
       const names = filesOf(x).map((f, k) => {
@@ -107,12 +121,7 @@ function buildExport(rows) {
     setCell(ws, XLSX.utils.encode_cell({ r: last, c: 1 }), yuanNum(claims.reduce((s, x) => s + x.amount_cents, 0)), MONEY_FMT);
     ws["!ref"] = XLSX.utils.encode_range({ s: { r: 0, c: 0 }, e: { r: last, c: 5 } });
     ws["!cols"] = [{ wch: 16 }, { wch: 12 }, { wch: 12 }, { wch: 36 }, { wch: 10 }, { wch: 44 }];
-
-    // 工作表名最长 31 字符、不能含 \/?*[]: ，重名加序号
-    let sheet = safeName(p.name).replace(/[\[\]]/g, "_").slice(0, 28);
-    for (let n = 2; usedSheetNames.has(sheet); n++) sheet = `${safeName(p.name).slice(0, 25)}(${n})`;
-    usedSheetNames.add(sheet);
-    XLSX.utils.book_append_sheet(wb, ws, sheet);
+    XLSX.utils.book_append_sheet(wb, ws, sheetNameFor(p.name, usedSheetNames));
   }
 
   const xlsxBuf = XLSX.write(wb, { type: "buffer", bookType: "xlsx", compression: true });
@@ -125,4 +134,4 @@ function buildExport(rows) {
   };
 }
 
-module.exports = { buildExport };
+module.exports = { buildExport, sheetNameFor };

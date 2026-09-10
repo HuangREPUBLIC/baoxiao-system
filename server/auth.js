@@ -23,18 +23,25 @@ function loadSecret() {
 }
 const SECRET = loadSecret();
 
-const verifyPassword = (pw, hash) => bcrypt.compareSync(String(pw), hash);
+// 查无此人时也拿一个假哈希跑一遍 bcrypt，响应时间跟"密码错"一样，没法靠计时试出哪些手机号是员工
+const DUMMY_HASH = bcrypt.hashSync(crypto.randomBytes(12).toString("hex"), 10);
+// 用异步比较：bcrypt 一次几十毫秒，同步版在有人狂试密码时会卡住整个服务
+const verifyPassword = (pw, hash) => bcrypt.compare(String(pw), hash || DUMMY_HASH);
 const signToken = (user) => jwt.sign({ id: user.id }, SECRET);
+const hmac = (s) => crypto.createHmac("sha256", SECRET).update(String(s)).digest("base64url");
 
-/* 岗位：沿用跟单系统的定义。admin 是管理员；其余岗位看 settings.roles 里的 template，
- * supervisor（技术主管/业务主管这类）算"主管"。管理员和主管能看全员的报销统计并结清。 */
+/* 岗位：沿用跟单系统的定义（admin 是管理员，其余岗位的名字在 settings.roles 里）。 */
 const roleOf = (u) => users.roles().find((r) => r.k === (u && u.role));
 const isAdmin = (u) => !!u && u.role === "admin";
-const isManager = (u) => isAdmin(u) || ((roleOf(u) || {}).template === "supervisor");
 const roleLabel = (u) => (isAdmin(u) ? "管理员" : ((roleOf(u) || {}).label || (u && u.role) || ""));
 
+// 审批人是固定职位：只有这些岗位能审批、看月底统计、确认已报销，其他人根本看不到这些入口。
+// 暂时只有管理员；以后定了别的职位，在 .env 里写 APPROVER_ROLES=admin,岗位键 就行，不用改代码。
+const APPROVER_ROLES = new Set(String(process.env.APPROVER_ROLES || "admin").split(",").map((s) => s.trim()).filter(Boolean));
+const isApprover = (u) => !!u && APPROVER_ROLES.has(u.role);
+
 const userPublic = (u) => ({ id: u.id, name: u.name, phone: u.phone, role: u.role,
-  roleLabel: roleLabel(u), isManager: isManager(u) });
+  roleLabel: roleLabel(u), isApprover: isApprover(u) });
 
 function authRequired(req, res, next) {
   const h = req.headers.authorization || "";
@@ -50,22 +57,24 @@ function authRequired(req, res, next) {
 }
 
 /* 发票图片链接签名：<img src> 带不上 Authorization 头，所以接口返回带签名的地址，
- * 只有有权看这张报销单的人才拿得到。12 小时后失效，重新打开页面会拿到新的。 */
-const FILE_URL_TTL = 12 * 3600 * 1000;
-const sigOf = (claimId, fileId, exp) =>
-  crypto.createHmac("sha256", SECRET).update(`${claimId}/${fileId}/${exp}`).digest("base64url").slice(0, 32);
+ * 只有有权看这张报销单的人才拿得到。
+ * 过期时间取整到 6 小时的边界：同一时段里同一张图的地址不变，浏览器缓存才能命中，
+ * 不会每刷新一次就把所有发票原图重新下载一遍（费手机流量）。实际有效期 12~18 小时。 */
+const URL_WINDOW = 6 * 3600 * 1000, URL_TTL = 12 * 3600 * 1000;
+const sigOf = (claimId, fileId, exp) => hmac(`file/${claimId}/${fileId}/${exp}`).slice(0, 32);
 function signedFileUrl(claimId, fileId) {
-  const exp = Date.now() + FILE_URL_TTL;
+  const exp = Math.ceil((Date.now() + URL_TTL) / URL_WINDOW) * URL_WINDOW;
   return `/api/files/${claimId}/${fileId}?exp=${exp}&sig=${sigOf(claimId, fileId, exp)}`;
 }
 function verifyFileSig(claimId, fileId, exp, sig) {
-  if (!exp || Number(exp) < Date.now() || typeof sig !== "string") return false;
-  const want = Buffer.from(sigOf(claimId, fileId, exp));
+  const e = Number(exp);
+  if (!Number.isFinite(e) || e < Date.now() || typeof sig !== "string") return false;
+  const want = Buffer.from(sigOf(claimId, fileId, e));
   const got = Buffer.from(sig);
   return want.length === got.length && crypto.timingSafeEqual(want, got);
 }
 
 module.exports = {
-  verifyPassword, signToken, userPublic, authRequired,
-  isAdmin, isManager, signedFileUrl, verifyFileSig
+  verifyPassword, signToken, hmac, userPublic, authRequired,
+  isAdmin, isApprover, signedFileUrl, verifyFileSig
 };
