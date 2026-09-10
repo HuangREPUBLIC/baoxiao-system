@@ -336,7 +336,11 @@ select.in{appearance:none;-webkit-appearance:none;
 .bar-top{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:0 4px 12px;font-size:var(--fs-sub);color:var(--ink-2);min-height:36px}
 .bar-top b{color:var(--ink);font-weight:600}
 .ap-list{display:grid;grid-template-columns:minmax(0,1fr);gap:12px}
-.ap-card{padding:14px 14px 12px}
+/* 卡片竖向排列、按钮/状态行用 margin-top:auto 压到底：电脑上两列并排时，
+   没图片的卡片会被网格拉到跟旁边一样高，按钮也跟旁边那张对齐，不会往上缩 */
+.ap-card{padding:14px 14px 12px;display:flex;flex-direction:column}
+.ap-card > .photos-grid,.ap-card > .ap-nofile{margin-bottom:12px}
+.ap-card > .ap-acts,.ap-card > .ap-status{margin-top:auto}
 .ap-head{display:flex;align-items:center;gap:10px;cursor:pointer}
 .ap-who{flex:1;min-width:0}
 .ap-name{font-weight:600;font-size:var(--fs-md)}
@@ -346,9 +350,9 @@ select.in{appearance:none;-webkit-appearance:none;
 .ap-date{font-size:var(--fs-sub);color:var(--ink-2)}
 .ap-reason{font-size:var(--fs-body);margin-top:6px;word-break:break-word;line-height:1.5}
 .ap-nofile{font-size:var(--fs-cap);color:var(--ink-2)}
-.ap-acts{display:flex;gap:10px;margin-top:12px}
+.ap-acts{display:flex;gap:10px}
 .ap-acts .btn{flex:1}
-.ap-status{display:flex;align-items:center;gap:8px;margin-top:12px;padding-top:10px;border-top:.5px solid var(--line);font-size:var(--fs-sub);color:var(--ink-2);flex-wrap:wrap}
+.ap-status{display:flex;align-items:center;gap:8px;padding-top:10px;border-top:.5px solid var(--line);font-size:var(--fs-sub);color:var(--ink-2);flex-wrap:wrap}
 .ap-approver{margin-left:auto;color:var(--ink);white-space:nowrap}
 
 /* ---------- 头像 ---------- */
@@ -461,8 +465,6 @@ table.tbl{border-collapse:collapse;width:100%;font-size:var(--fs-sm);font-varian
 .m-actions .btn{flex:1}
 .settle-box{text-align:center;padding:2px 0 4px}
 .settle-sub{color:var(--ink-2);font-size:var(--fs-sub);margin-top:2px}
-.settle-steps{margin:12px 0 0;padding-left:20px;color:var(--ink);line-height:1.7}
-.fname{word-break:break-all;color:var(--ink);font-weight:600}
 .guide{text-align:left}
 .guide-step{font-size:var(--fs-body);line-height:1.7;padding:4px 0}
 .guide-step b{color:var(--blue-2);margin-right:4px}

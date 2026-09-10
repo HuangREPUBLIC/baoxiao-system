@@ -4,7 +4,6 @@
  *   员工提交报销（类别/金额/日期/事由/发票图片）→ 审批人（固定职位，暂时只有管理员）通过或驳回
  *   → 月底在「统计」里按人看已通过的金额 → 确认「已报销」（标记为已报销）
  *   → 再问要不要删除这批记录和发票图片（删了不占空间；保留的以后也能在「结清记录」里删）。
- *   另有一个可选的「导出明细」（Excel + 发票图片 zip），跟报销流程不绑定。
  *
  * 谁能做什么：
  *   - 所有员工：提交报销；看、改、删自己没通过的单（已通过/已报销的不能再改/删，免得统计对不上）
@@ -23,7 +22,6 @@ const path = require("path");
 const { db, tx, uid, users, FILE_DIR, TMP_DIR } = require("./db");
 const A = require("./auth");
 const P = require("./push");
-const { buildExport } = require("./export");
 
 const router = express.Router();
 
@@ -38,7 +36,6 @@ const filesOf = (r) => { try { return JSON.parse(r.files || "[]"); } catch (e) {
 const getClaim = (id) => db.prepare("SELECT * FROM claims WHERE id = ?").get(String(id || ""));
 const claimDir = (id) => path.join(FILE_DIR, id);
 const inList = (arr) => arr.map(() => "?").join(",");
-const idList = (v) => [...new Set((Array.isArray(v) ? v : []).map(String))].slice(0, 5000);
 const versionOf = (r) => r.updated_at || r.created_at;
 // 新版本号保证比旧的大（同一毫秒内连改两次也能区分）
 const nextVersion = (r) => Math.max(Date.now(), versionOf(r) + 1);
@@ -349,7 +346,7 @@ router.post("/claims/:id/reject", A.authRequired, (req, res) => {
   res.json({ claim: claimPublic(getClaim(r.id), me) });
 });
 
-/* ---------------- 月底统计 / 导出 / 已报销（仅审批人） ---------------- */
+/* ---------------- 月底统计 / 已报销（仅审批人） ---------------- */
 router.get("/stats", A.authRequired, approverRequired, (req, res) => {
   const me = req.user;
   const q = req.query.month;
@@ -383,19 +380,6 @@ router.get("/stats", A.authRequired, approverRequired, (req, res) => {
     people: [...people.values()].map((p) => Object.assign(p, { cats: catList(p.cats) })).sort((a, b) => b.amount - a.amount),
     pending: { count: pend.c, amount: pend.s }
   });
-});
-
-// 可选的导出明细（Excel + 发票图片 zip），不影响任何数据
-router.post("/export", A.authRequired, approverRequired, (req, res) => {
-  const ids = idList((req.body || {}).ids);
-  if (!ids.length) throw bad("没有要导出的单子");
-  const rows = db.prepare(`SELECT * FROM claims WHERE id IN (${inList(ids)})`).all(...ids).filter((r) => canSettle(req.user, r));
-  if (!rows.length) throw bad("这些单子已经报销或还没通过审批");
-  const out = buildExport(rows);
-  res.setHeader("Content-Type", "application/zip");
-  res.setHeader("Content-Disposition", `attachment; filename="baoxiao.zip"; filename*=UTF-8''${encodeURIComponent(out.filename)}`);
-  res.setHeader("Cache-Control", "no-store");
-  res.send(out.buffer);
 });
 
 // 确认已报销：items 是统计页上显示的 [{id, version}]。逐笔核对：还在、已通过、版本没变，

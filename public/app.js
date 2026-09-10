@@ -40,8 +40,7 @@ let state = {
   stats: { month: "", data: null, open: {} }, settlements: null,
   claim: null,
   form: null, approvers: null, lastApproverId: "", approversAt: 0,
-  notifs: null, pushOn: false,
-  lastExport: null
+  notifs: null, pushOn: false
 };
 const TOP_VIEWS = ["home", "approve", "stats", "mine"];
 let route = { v: "home", id: null };
@@ -749,8 +748,7 @@ function vStats() {
     <div class="stat-sub">${d.count} 笔 · ${d.people.length} 人${d.scope === "mine" ? " · 只含你审批通过的" : ""}</div>
     ${d.count ? catBarHtml(d.byCategory, d.total, "catbar") + legend : ""}
     ${d.pending.count ? `<div class="note warn">另有 ${d.pending.count} 笔待审批（${money(d.pending.amount)}）还没算进来</div>` : ""}
-    ${d.count ? `<div class="stat-acts"><button class="btn" onclick="A.settle('')">${icon("check")}全部已报销</button>
-      <button class="btn ghost" onclick="A.exportStats()">${icon("download")}导出明细</button></div>` : ""}
+    ${d.count ? `<div class="stat-acts"><button class="btn" onclick="A.settle('')">${icon("check")}全部已报销</button></div>` : ""}
   </section>`;
   const people = d.people.length
     ? `<section class="group"><div class="group-title">按报销人<span class="right">点开看明细</span></div>
@@ -766,29 +764,6 @@ function settlementsHtml() {
       <div class="row-sub">${fmtStamp(x.createdAt)} · ${x.count} 笔 · ${esc(x.by)} 确认${x.kept ? ` · 还保留着 ${x.kept} 笔记录` : ""}</div></div>
     <div class="row-value num">${money(x.amount)}</div>
     ${x.kept ? `<button class="act-btn danger" onclick="A.purgeSettlement('${x.id}')">删除记录</button>` : ""}</div>`).join("")}</div></section>`;
-}
-function fileNameFromDisposition(h) {
-  const m = /filename\*=UTF-8''([^;]+)/i.exec(h || "");
-  try { return m ? decodeURIComponent(m[1]) : ""; } catch (e) { return ""; }
-}
-// 保存导出文件：手机上优先走系统分享（存到「文件」/发微信），电脑上直接下载
-async function saveBlob(blob, name) {
-  if (isMobileDevice() && navigator.canShare && typeof File === "function") {
-    try {
-      const file = new File([blob], name, { type: blob.type || "application/zip" });
-      if (navigator.canShare({ files: [file] })) { await navigator.share({ files: [file], title: name }); return true; }
-    } catch (e) {
-      if (e && e.name === "AbortError") return false;     // 用户自己取消了分享面板
-    }
-  }
-  try {
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url; a.download = name; a.rel = "noopener";
-    document.body.appendChild(a); a.click(); a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 120000);
-    return true;
-  } catch (e) { return false; }
 }
 
 /* ================= 通知 / 我的 ================= */
@@ -900,7 +875,7 @@ const A = {
     state.mine = state.approvers = state.notifs = state.claim = state.settlements = null;
     state.approvals = { tab: "pending", list: null };
     state.stats = { month: "", data: null, open: {} };
-    state.counts = { toApprove: 0, unread: 0 }; state.canStats = false; state.canApprove = false; state.lastExport = null;
+    state.counts = { toApprove: 0, unread: 0 }; state.canStats = false; state.canApprove = false;
     lsSet(TOKEN_KEY, null);
     backStack = []; route = { v: "home", id: null };
     closeModal(); lightbox = null; renderLightbox();
@@ -1135,29 +1110,6 @@ const A = {
         await loadView("stats").catch(() => { }); render();
       }
     });
-  },
-  // 可选：把统计页当前显示的单子导出成 Excel + 发票图片（zip），不影响任何数据
-  async exportStats() {
-    const d = state.stats.data;
-    if (!d || !d.count) return;
-    const ids = d.people.reduce((a, p) => a.concat(p.claims.map(c => c.id)), []);
-    toast("正在导出…", true);
-    let r;
-    try {
-      r = await fetch("/api/export", {
-        method: "POST",
-        headers: { Authorization: "Bearer " + state.token, "Content-Type": "application/json" },
-        body: JSON.stringify({ ids })
-      });
-    } catch (e) { return toast("网络不通，导出失败"); }
-    if (!r.ok) {
-      let j = null; try { j = await r.json(); } catch (e) { }
-      return toast((j && j.error) || "导出失败");
-    }
-    const blob = await r.blob();
-    const name = fileNameFromDisposition(r.headers.get("Content-Disposition")) || "报销明细.zip";
-    const ok = await saveBlob(blob, name);
-    toast(ok ? "已导出" : "没有保存");
   },
 
   /* ---- 通知 ---- */
