@@ -698,7 +698,7 @@ function vApprove() {
     <button class="${a.tab === "done" ? "on" : ""}" onclick="A.apTab('done')">已处理</button></div>`;
   if (!a.list) return seg + loadingHtml();
   if (!a.list.length) {
-    return seg + (a.tab === "pending" ? emptyHtml("approve", "没有待审批的报销", "别人提交给你的报销会出现在这里") : emptyHtml("approve", "还没有处理过的报销"));
+    return seg + (a.tab === "pending" ? emptyHtml("approve", "没有待审批的报销") : emptyHtml("approve", "还没有处理过的报销"));
   }
   const top = a.tab === "pending" ? `<div class="bar-top"><span>${a.list.length} 笔 · 合计 <b>${money(sumOf(a.list))}</b></span>
     ${a.list.length > 1 ? `<button class="act-btn" onclick="A.approveAll()">${icon("check")}全部通过</button>` : ""}</div>` : "";
@@ -753,7 +753,7 @@ function vStats() {
   const people = d.people.length
     ? `<section class="group"><div class="group-title">按报销人<span class="right">点开看明细</span></div>
         <div class="card">${d.people.map(personHtml).join("")}</div></section>`
-    : emptyHtml("stats", "没有待报销的单子", "审批通过的报销会汇总到这里");
+    : emptyHtml("stats", "没有待报销的单子");
   return chips + card + people + settlementsHtml();
 }
 function settlementsHtml() {
@@ -770,7 +770,7 @@ function settlementsHtml() {
 function vNotifs() {
   const l = state.notifs;
   if (!l) return loadingHtml();
-  if (!l.length) return emptyHtml("bell", "暂无通知", "有人提交报销给你、或你的报销有结果时会通知你");
+  if (!l.length) return emptyHtml("bell", "暂无通知");
   const unread = l.filter(n => !n.read).length;
   return `${unread ? `<div class="bar-top"><span>${unread} 条未读</span><button class="act-btn" onclick="A.readAll()">全部已读</button></div>` : ""}
     <div class="card">${l.map(n => `<button class="notif ${n.read ? "" : "unread"}" onclick="A.openNotif('${n.id}','${n.claimId || ""}')">
