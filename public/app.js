@@ -530,7 +530,7 @@ function vHome() {
     <div class="hero-foot"><span class="hero-note">${waiting ? `待到账 <b>${money(waiting)}</b>` : "审批通过后，月底统一报销"}</span>
       <button class="hero-btn" onclick="A.newClaim()">${icon("plus")}记一笔</button></div>
   </section>`;
-  if (!list.length) return pushTipHtml() + hero + emptyHtml("receipt", "还没有报销记录", "点「记一笔」，填金额、拍发票，提交给审批人");
+  if (!list.length) return pushTipHtml() + hero + emptyHtml("receipt", "还没有报销记录");
   const seg = `<div class="seg">${[["all", "全部"], ["pending", "待审批"], ["approved", "已通过"], ["settled", "已报销"], ["rejected", "已驳回"]].map(t =>
     `<button class="${f === t[0] ? "on" : ""}" onclick="A.mineFilter('${t[0]}')">${t[1]}${counts[t[0]] ? ` <span class="seg-n">${counts[t[0]]}</span>` : ""}</button>`).join("")}</div>`;
   const body = shown.length ? groupByMonth(shown).map(g => `<section class="group">
