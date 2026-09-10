@@ -1,0 +1,12 @@
+# Caddy 站点：baoxiao.glorytianjin.com → 本机 3002 端口
+# 服务器上 80/443 是 Caddy（跟单、计件系统也挂在它下面）。把下面这段追加到 /etc/caddy/Caddyfile，
+# 先 `caddy validate --config /etc/caddy/Caddyfile`，再 `systemctl reload caddy`。
+# Caddy 会自动申请并续期 HTTPS 证书——装到手机主屏（PWA）和系统推送都必须 HTTPS。
+baoxiao.glorytianjin.com {
+	encode gzip
+	# 一次提交可以带很多张发票（前端已经压缩过，单张一般几百 KB）
+	request_body {
+		max_size 200MB
+	}
+	reverse_proxy localhost:3002
+}

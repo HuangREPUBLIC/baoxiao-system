@@ -1,0 +1,24 @@
+{
+  "name": "baoxiao-system",
+  "version": "1.0.0",
+  "description": "报销系统 — 提交报销（带发票图片）→ 指定人审批 → 月底按人统计金额，导出后清空。员工账号读自「跟单系统」",
+  "type": "commonjs",
+  "main": "server/index.js",
+  "scripts": {
+    "start": "node --env-file-if-exists=.env server/index.js",
+    "dev": "node --env-file-if-exists=.env --watch server/index.js",
+    "test": "node test/run.js"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "bcryptjs": "^2.4.3",
+    "express": "^4.19.2",
+    "jsonwebtoken": "^9.0.2",
+    "multer": "^2.0.2",
+    "web-push": "^3.6.7",
+    "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"
+  },
+  "license": "UNLICENSED"
+}

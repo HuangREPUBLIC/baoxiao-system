@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>费用报销</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <meta name="theme-color" content="#1C4E9D">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/app-icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+  <!-- iOS 添加到主屏后全屏运行 -->
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="报销">
+  <meta name="mobile-web-app-capable" content="yes">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <!-- JS 跑起来之前先有一份静态的欢迎界面，手机上打开不会先白屏 -->
+  <div id="app"><div class="login-page"><div class="login-inner"><div class="login-brand">
+    <div class="login-logo"><img src="/app-icon.svg" alt=""></div>
+    <p class="login-company">天津锦利国际贸易有限公司</p>
+    <h1 class="login-title">费用报销</h1>
+  </div></div></div></div>
+  <div class="msg" id="msg" role="status" aria-live="polite"></div>
+  <div class="mask" id="mask"></div>
+  <script>
+    // 锁定屏幕：禁止手机上双指/双击缩放整个页面（大图查看器里单独放开）
+    document.addEventListener("gesturestart", function (e) { e.preventDefault(); }, { passive: false });
+    document.addEventListener("dblclick", function (e) { e.preventDefault(); }, { passive: false });
+  </script>
+  <script src="/app.js"></script>
+  <script>
+    if ("serviceWorker" in navigator) {
+      window.addEventListener("load", function () {
+        navigator.serviceWorker.register("/sw.js").catch(function () {});
+      });
+    }
+  </script>
+</body>
+</html>
