@@ -6,12 +6,12 @@
  * 不碰真实的 data/ 目录，也不碰跟单系统的库。
  * 假账号：吴管理(admin，唯一审批人) 张三(业务员) 李四(业务主管) 王五(下厂员) 已离职(deleted)
  */
-const { spawn, spawnSync } = require("child_process");
+const { spawn } = require("child_process");
 const assert = require("assert/strict");
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
-const XLSX = require("xlsx");
+const ExcelJS = require("exceljs");
 
 const PORT = 3950 + Math.floor(Math.random() * 40);
 const BASE = `http://localhost:${PORT}`;
@@ -53,27 +53,6 @@ async function call(method, p, opts = {}) {
   return { status: r.status, data, headers: r.headers };
 }
 const apiCall = (method, p, opts) => call(method, "/api" + p, opts);
-
-// 读 zip：只需要支持我们自己写的"存储"模式
-function readZip(buf) {
-  const eocd = buf.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
-  assert.ok(eocd >= 0, "zip 结尾标记缺失");
-  const n = buf.readUInt16LE(eocd + 10);
-  let p = buf.readUInt32LE(eocd + 16);
-  const out = {};
-  for (let i = 0; i < n; i++) {
-    assert.equal(buf.readUInt32LE(p), 0x02014b50, "中央目录签名不对");
-    const flags = buf.readUInt16LE(p + 8);
-    const size = buf.readUInt32LE(p + 20);
-    const nl = buf.readUInt16LE(p + 28), el = buf.readUInt16LE(p + 30), cl = buf.readUInt16LE(p + 32);
-    const lo = buf.readUInt32LE(p + 42);
-    const name = buf.slice(p + 46, p + 46 + nl).toString("utf8");
-    const lnl = buf.readUInt16LE(lo + 26), lel = buf.readUInt16LE(lo + 28);
-    out[name] = { flags, data: buf.slice(lo + 30 + lnl + lel, lo + 30 + lnl + lel + size) };
-    p += 46 + nl + el + cl;
-  }
-  return out;
-}
 
 const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg==", "base64");
 const PDF = Buffer.from("%PDF-1.4\n% fake invoice\n");
@@ -257,38 +236,35 @@ test("月底统计：按人按类别合计，按月筛选", async () => {
   assert.equal((await apiCall("GET", "/stats?month[]=2026-08", { token: T.admin })).status, 200, "奇怪的参数不能 500");
 });
 
-test("导出明细（可选）：zip 里有 Excel（汇总+每人明细）和按人分文件夹的发票，文件名 UTF-8", async () => {
+test("导出明细：直接一个 Excel 文件（不是 zip），汇总页 + 每人明细，发票是嵌在表格里的真实图片", async () => {
   assert.equal((await apiCall("POST", "/export", { token: T.wang, json: { ids: [T.c1.id] } })).status, 403);
   const r = await apiCall("POST", "/export", { token: T.admin, json: { ids: [T.c1.id, T.c3.id, T.c2.id] } });
   assert.equal(r.status, 200);
-  assert.equal(r.headers.get("content-type"), "application/zip");
-  assert.match(decodeURIComponent(r.headers.get("content-disposition")), /报销_2026年8月_2人_1756\.28元\.zip/);
-  const zip = readZip(r.data);
-  const names = Object.keys(zip);
-  const xlsxName = names.find((n) => n.endsWith(".xlsx"));
-  assert.equal(xlsxName, "报销明细_2026年8月.xlsx");
-  assert.ok(Object.values(zip).every((e) => e.flags & 0x0800), "文件名要带 UTF-8 标记");
-  const invoices = names.filter((n) => n.startsWith("发票/张三/"));
-  assert.equal(invoices.length, 2, names.join("\n"));
-  assert.ok(invoices.some((n) => /^发票\/张三\/2026-08-09_车费_45\.50元_1-\d\.png$/.test(n)));
-  assert.ok(!names.some((n) => n.includes("快递费")), "未通过的单不能被导出");
+  assert.match(r.headers.get("content-type"), /spreadsheetml/);
+  assert.match(decodeURIComponent(r.headers.get("content-disposition")), /报销明细_2026年8月_2人_1756\.28元\.xlsx/);
 
-  const wb = XLSX.read(zip[xlsxName].data, { type: "buffer" });
-  assert.deepEqual(wb.SheetNames, ["汇总", "吴管理", "张三"]);
-  const sum = XLSX.utils.sheet_to_json(wb.Sheets["汇总"], { header: 1 });
-  assert.deepEqual(sum[0].slice(0, 3), ["报销人", "笔数", "金额"]);
-  assert.deepEqual(sum[sum.length - 1].slice(0, 3), ["合计", 2, 1756.28]);
-  const zs = XLSX.utils.sheet_to_json(wb.Sheets["张三"], { header: 1, raw: false });
-  assert.deepEqual(zs[0], ["日期", "金额", "类别", "描述", "审批人", "发票文件"]);
-  assert.equal(zs[1][0], "2026年8月9日");
-  assert.equal(zs[1][2], "车费");
-  assert.equal(zs[1][4], "吴管理");
-  assert.equal(zs[zs.length - 1][0], "汇总");
+  const wb = new ExcelJS.Workbook();
+  await wb.xlsx.load(r.data);
+  assert.deepEqual(wb.worksheets.map((w) => w.name), ["汇总", "吴管理", "张三"], "未通过的单不能被导出");
+  const sum = wb.getWorksheet("汇总");
+  assert.deepEqual(sum.getRow(1).values.slice(1, 4), ["报销人", "笔数", "金额"]);
+  assert.deepEqual(sum.getRow(sum.rowCount).values.slice(1, 4), ["合计", 2, 1756.28]);
 
-  const tmp = path.join(DATA_DIR, "check.zip");
-  fs.writeFileSync(tmp, r.data);
-  const u = spawnSync("unzip", ["-t", tmp], { encoding: "utf8" });
-  if (!u.error) assert.equal(u.status, 0, u.stdout + u.stderr);
+  const zs = wb.getWorksheet("张三");
+  assert.deepEqual(zs.getRow(1).values.slice(1, 6), ["日期", "金额", "类别", "描述", "发票图片"]);
+  const row = zs.getRow(2);
+  assert.equal(row.getCell(1).value.toISOString().slice(0, 10), "2026-08-09");
+  assert.equal(row.getCell(1).numFmt, 'yyyy"年"m"月"d"日"');
+  assert.equal(row.getCell(2).value, 45.5);
+  assert.equal(row.getCell(3).value, "车费");
+  const imgs = zs.getImages();
+  assert.equal(imgs.length, 1, "PNG 发票要作为真实图片嵌进表格");
+  assert.equal(Math.floor(imgs[0].range.tl.nativeRow), 1, "图片放在这张单子那一行");
+  const media = wb.model.media.find((m) => m.index === Number(imgs[0].imageId));
+  assert.ok(media && Buffer.compare(Buffer.from(media.buffer), PNG) === 0, "嵌进去的就是原图");
+  assert.ok([5, 6].some((c) => String(row.getCell(c).value || "").includes("电子发票.pdf")), "PDF 放不进格子，写上文件名");
+  assert.equal(zs.getRow(zs.rowCount).getCell(1).value, "汇总");
+  assert.equal(wb.getWorksheet("吴管理").getImages().length, 0);
 });
 
 test("导出：怪名字（History、单引号、大小写重名）不能让 Excel 报错", async () => {

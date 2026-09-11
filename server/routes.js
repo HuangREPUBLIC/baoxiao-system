@@ -4,7 +4,7 @@
  *   员工提交报销（类别/金额/日期/事由/发票图片）→ 审批人（固定职位，暂时只有管理员）通过或驳回
  *   → 月底在「统计」里按人看已通过的金额 → 确认「已报销」（标记为已报销）
  *   → 再问要不要删除这批记录和发票图片（删了不占空间；保留的以后也能在「结清记录」里删）。
- *   另有一个可选的「导出明细」（Excel + 发票图片 zip），跟报销流程不绑定。
+ *   另有一个「导出明细」（一个 Excel，发票图片直接嵌在表格里），跟报销流程不绑定。
  *
  * 谁能做什么：
  *   - 所有员工：提交报销；看、改、删自己没通过的单（已通过/已报销的不能再改/删，免得统计对不上）
@@ -385,17 +385,19 @@ router.get("/stats", A.authRequired, approverRequired, (req, res) => {
   });
 });
 
-// 可选的导出明细（Excel + 发票图片 zip），不影响任何数据
-router.post("/export", A.authRequired, approverRequired, (req, res) => {
-  const ids = idList((req.body || {}).ids);
-  if (!ids.length) throw bad("没有要导出的单子");
-  const rows = db.prepare(`SELECT * FROM claims WHERE id IN (${inList(ids)})`).all(...ids).filter((r) => canSettle(req.user, r));
-  if (!rows.length) throw bad("这些单子已经报销或还没通过审批");
-  const out = buildExport(rows);
-  res.setHeader("Content-Type", "application/zip");
-  res.setHeader("Content-Disposition", `attachment; filename="baoxiao.zip"; filename*=UTF-8''${encodeURIComponent(out.filename)}`);
-  res.setHeader("Cache-Control", "no-store");
-  res.send(out.buffer);
+// 导出明细：一个 Excel 文件，发票图片直接嵌在表格里，不影响任何数据
+router.post("/export", A.authRequired, approverRequired, async (req, res, next) => {
+  try {
+    const ids = idList((req.body || {}).ids);
+    if (!ids.length) throw bad("没有要导出的单子");
+    const rows = db.prepare(`SELECT * FROM claims WHERE id IN (${inList(ids)})`).all(...ids).filter((r) => canSettle(req.user, r));
+    if (!rows.length) throw bad("这些单子已经报销或还没通过审批");
+    const out = await buildExport(rows);
+    res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+    res.setHeader("Content-Disposition", `attachment; filename="baoxiao.xlsx"; filename*=UTF-8''${encodeURIComponent(out.filename)}`);
+    res.setHeader("Cache-Control", "no-store");
+    res.send(out.buffer);
+  } catch (e) { next(e); }
 });
 
 // 确认已报销：items 是统计页上显示的 [{id, version}]。逐笔核对：还在、已通过、版本没变，

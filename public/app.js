@@ -775,7 +775,7 @@ function fileNameFromDisposition(h) {
 async function saveBlob(blob, name) {
   if (isMobileDevice() && navigator.canShare && typeof File === "function") {
     try {
-      const file = new File([blob], name, { type: blob.type || "application/zip" });
+      const file = new File([blob], name, { type: blob.type || "application/octet-stream" });
       if (navigator.canShare({ files: [file] })) { await navigator.share({ files: [file], title: name }); return true; }
     } catch (e) {
       if (e && e.name === "AbortError") return false;     // 用户自己取消了分享面板
@@ -1136,7 +1136,7 @@ const A = {
       }
     });
   },
-  // 可选：把统计页当前显示的单子导出成 Excel + 发票图片（zip），不影响任何数据
+  // 把统计页当前显示的单子导出成一个 Excel（发票图片嵌在表格里），不影响任何数据
   async exportStats() {
     const d = state.stats.data;
     if (!d || !d.count) return;
@@ -1155,7 +1155,7 @@ const A = {
       return toast((j && j.error) || "导出失败");
     }
     const blob = await r.blob();
-    const name = fileNameFromDisposition(r.headers.get("Content-Disposition")) || "报销明细.zip";
+    const name = fileNameFromDisposition(r.headers.get("Content-Disposition")) || "报销明细.xlsx";
     const ok = await saveBlob(blob, name);
     toast(ok ? "已导出" : "没有保存");
   },
