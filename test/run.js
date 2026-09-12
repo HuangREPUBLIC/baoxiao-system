@@ -425,7 +425,8 @@ test("任命审批人：被任命的人能审批，管理员只剩查看", async
   // 确认已报销：管理员 403，张三可以；导出明细管理员仍然能用（只读）
   const item = [{ id: c.id, version: ok.data.claim.version }];
   assert.equal((await apiCall("POST", "/settle", { token: T.admin, json: { items: item } })).status, 403);
-  assert.equal((await apiCall("POST", "/export", { token: T.admin, json: { ids: [c.id] } })).status, 200, "管理员还能导出明细");
+  assert.equal((await apiCall("POST", "/export", { token: T.admin, json: { ids: [c.id] } })).status, 403, "导出明细也只有审批人能做");
+  assert.equal((await apiCall("POST", "/export", { token: T.zhang, json: { ids: [c.id] } })).status, 200);
   const st = await apiCall("POST", "/settle", { token: T.zhang, json: { items: item } });
   assert.equal(st.status, 200);
   assert.equal((await apiCall("POST", `/settlements/${st.data.id}/purge`, { token: T.admin })).status, 403);

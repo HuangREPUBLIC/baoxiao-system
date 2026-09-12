@@ -399,7 +399,7 @@ router.post("/claims/:id/reject", A.authRequired, (req, res) => {
   res.json({ claim: claimPublic(getClaim(r.id), me) });
 });
 
-/* ---------------- 月底统计 / 导出 / 已报销（管理员能看，只有审批人能确认报销） ---------------- */
+/* ---------------- 月底统计 / 导出 / 已报销（管理员能看数字，导出和确认报销只有审批人能做） ---------------- */
 router.get("/stats", A.authRequired, approvalViewRequired, (req, res) => {
   const me = req.user;
   const q = req.query.month;
@@ -435,8 +435,8 @@ router.get("/stats", A.authRequired, approvalViewRequired, (req, res) => {
   });
 });
 
-// 导出明细：一个 Excel 文件，发票图片直接嵌在表格里，不影响任何数据
-router.post("/export", A.authRequired, approvalViewRequired, async (req, res, next) => {
+// 导出明细（仅审批人）：一个 Excel 文件，发票图片直接嵌在表格里，不影响任何数据
+router.post("/export", A.authRequired, approverRequired, async (req, res, next) => {
   try {
     const ids = idList((req.body || {}).ids);
     if (!ids.length) throw bad("没有要导出的单子");

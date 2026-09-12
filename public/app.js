@@ -753,7 +753,7 @@ function vStats() {
     <div class="stat-sub">${d.count} 笔 · ${d.people.length} 人${d.scope === "mine" ? " · 只含你审批通过的" : ""}</div>
     ${d.count ? catBarHtml(d.byCategory, d.total, "catbar") + legend : ""}
     ${d.pending.count ? `<div class="note warn">另有 ${d.pending.count} 笔待审批（${money(d.pending.amount)}）还没算进来</div>` : ""}
-    ${d.count ? `<div class="stat-acts">${state.canAct ? `<button class="btn" onclick="A.settle('')">${icon("check")}全部已报销</button>` : ""}
+    ${d.count && state.canAct ? `<div class="stat-acts"><button class="btn" onclick="A.settle('')">${icon("check")}全部已报销</button>
       <button class="btn ghost" onclick="A.exportStats()">${icon("download")}导出明细</button></div>` : ""}
   </section>`;
   const people = d.people.length
