@@ -9,7 +9,7 @@ const jwt = require("jsonwebtoken");
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
-const { users, DATA_DIR } = require("./db");
+const { users, settings, DATA_DIR } = require("./db");
 
 function loadSecret() {
   if (process.env.JWT_SECRET) return process.env.JWT_SECRET;
@@ -35,13 +35,27 @@ const roleOf = (u) => users.roles().find((r) => r.k === (u && u.role));
 const isAdmin = (u) => !!u && u.role === "admin";
 const roleLabel = (u) => (isAdmin(u) ? "管理员" : ((roleOf(u) || {}).label || (u && u.role) || ""));
 
-// 审批人是固定职位：只有这些岗位能审批、看月底统计、确认已报销，其他人根本看不到这些入口。
-// 暂时只有管理员；以后定了别的职位，在 .env 里写 APPROVER_ROLES=admin,岗位键 就行，不用改代码。
-const APPROVER_ROLES = new Set(String(process.env.APPROVER_ROLES || "admin").split(",").map((s) => s.trim()).filter(Boolean));
-const isApprover = (u) => !!u && APPROVER_ROLES.has(u.role);
+/* 审批人：全公司只有一个，由管理员在「我的 → 审批人」里任命（存在本系统的 settings 表）。
+ * 只有这个人能审批、确认已报销、删记录；管理员也看得到审批和统计两个页面，但只能看不能操作。
+ * 还没任命、或被任命的人在跟单系统里被删了时，管理员暂时兼任，不会出现「没人能批」的空档。 */
+const APPROVER_KEY = "approver_id";
+function approver() {
+  const id = settings.get(APPROVER_KEY);
+  if (!id) return null;
+  const u = users.byId(id);
+  return u && !u.deleted ? u : null;
+}
+const setApprover = (id) => settings.set(APPROVER_KEY, String(id || ""));
+const isApprover = (u) => {
+  if (!u) return false;
+  const a = approver();
+  return a ? u.id === a.id : isAdmin(u);
+};
+// 审批页/统计页的可见范围：审批人（能操作）+ 管理员（只读）
+const canViewApprovals = (u) => isApprover(u) || isAdmin(u);
 
 const userPublic = (u) => ({ id: u.id, name: u.name, phone: u.phone, role: u.role,
-  roleLabel: roleLabel(u), isApprover: isApprover(u) });
+  roleLabel: roleLabel(u), isAdmin: isAdmin(u), isApprover: isApprover(u) });
 
 function authRequired(req, res, next) {
   const h = req.headers.authorization || "";
@@ -75,6 +89,6 @@ function verifyFileSig(claimId, fileId, exp, sig) {
 }
 
 module.exports = {
-  verifyPassword, signToken, hmac, userPublic, authRequired,
-  isAdmin, isApprover, signedFileUrl, verifyFileSig
+  verifyPassword, signToken, hmac, userPublic, authRequired, roleLabel,
+  isAdmin, isApprover, canViewApprovals, approver, setApprover, signedFileUrl, verifyFileSig
 };

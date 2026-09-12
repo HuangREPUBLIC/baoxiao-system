@@ -34,7 +34,8 @@ const lsSet = (k, v) => { try { if (v === null) localStorage.removeItem(k); else
 /* ================= 状态 ================= */
 let state = {
   token: lsGet(TOKEN_KEY),
-  me: null, counts: { toApprove: 0, unread: 0 }, canStats: false, canApprove: false,
+  // canView：看得到审批/统计（审批人 + 管理员）；canAct：能真的审批、确认已报销（只有审批人）
+  me: null, counts: { toApprove: 0, unread: 0 }, canView: false, canAct: false, approver: null,
   mine: null, mineFilter: "all",
   approvals: { tab: "pending", list: null },
   stats: { month: "", data: null, open: {} }, settlements: null,
@@ -44,6 +45,8 @@ let state = {
   lastExport: null
 };
 const TOP_VIEWS = ["home", "approve", "stats", "mine"];
+// 当前审批人的名字（管理员还没任命时由管理员自己审批）
+const approverName = () => (state.approver ? state.approver.name : "管理员");
 let route = { v: "home", id: null };
 let backStack = [];           // 子页面（记一笔/详情/通知）的返回栈
 let showWelcome = false;
@@ -320,8 +323,8 @@ function go(v, id) {
   setRoute(v, id);
 }
 function setRoute(v, id) {
-  // 审批、统计只有审批人（管理员）能进；普通员工连入口都没有，直接打地址也回首页
-  if ((v === "stats" || v === "approve") && !state.canApprove) v = "home";
+  // 审批、统计只有审批人和管理员能进；普通员工连入口都没有，直接打地址也回首页
+  if ((v === "stats" || v === "approve") && !state.canView) v = "home";
   route = { v, id: id || null };
   if (v === "claim" && (!state.claim || state.claim.id !== id)) state.claim = null;
   lightbox = null; renderLightbox();
@@ -404,8 +407,8 @@ function bellHtml() {
   return `<button class="icon-btn nav-bell" onclick="go('notifs')" aria-label="通知">${icon("bell")}${n ? `<span class="badge">${cap99(n)}</span>` : ""}</button>`;
 }
 function tabbarHtml() {
-  // 中间是凸起的「记一笔」，两边对称：审批人（管理员）是 报销 审批 ＋ 统计 我的；普通员工只有 报销 ＋ 我的
-  const tabs = state.canApprove
+  // 中间是凸起的「记一笔」，两边对称：审批人和管理员是 报销 审批 ＋ 统计 我的；普通员工只有 报销 ＋ 我的
+  const tabs = state.canView
     ? [["home", "报销", "receipt"], ["approve", "审批", "approve"], ["stats", "统计", "stats"], ["mine", "我的", "mine"]]
     : [["home", "报销", "receipt"], ["mine", "我的", "mine"]];
   const html = tabs.map(t => {
@@ -421,7 +424,7 @@ function tabbarHtml() {
 function sidebarHtml() {
   const m = me();
   const items = [["home", "我的报销", "receipt"]];
-  if (state.canApprove) items.push(["approve", "审批", "approve"], ["stats", "月底统计", "stats"]);
+  if (state.canView) items.push(["approve", "审批", "approve"], ["stats", "月底统计", "stats"]);
   items.push(["notifs", "通知", "bell"], ["mine", "我的", "mine"]);
   const active = (TOP_VIEWS.indexOf(route.v) >= 0 || route.v === "notifs") ? route.v : ((backStack[0] || {}).v || "home");
   return `<nav class="dsidebar">
@@ -494,7 +497,7 @@ function claimRowHtml(c, opts) {
   opts = opts || {};
   const st = STATUS[c.status] || ["", ""];
   const head = opts.showUser ? `${c.userName} · ${c.category}` : c.category;
-  const sub = [fmtDate(c.spentOn), c.reason || (opts.showUser ? "" : c.status === "pending" ? "等待管理员审批" : c.approverName)].filter(Boolean).join(" · ");
+  const sub = [fmtDate(c.spentOn), c.reason || (opts.showUser ? "" : c.status === "pending" ? `等待${approverName()}审批` : c.approverName)].filter(Boolean).join(" · ");
   return `<button class="claim-row ${c.status}" onclick="A.openClaim('${c.id}')">
     <span class="cat-ic" style="${catStyle(c.category)}">${icon(catOf(c.category).ic)}</span>
     <span class="cr-main"><span class="cr-title"><span class="cr-title-t">${esc(head)}</span>${c.files.length ? `<span class="cr-att">${icon("image")}${c.files.length}</span>` : ""}</span>
@@ -542,7 +545,7 @@ function vHome() {
 }
 
 /* ================= 记一笔 / 修改 ================= */
-// 审批人是固定职位（暂时只有管理员），提交时不用选
+// 审批人由管理员任命，全公司一个，提交时不用选
 function newForm() {
   return { id: null, category: "", amount: "", spentOn: todayStr(), reason: "", keep: [], added: [] };
 }
@@ -667,7 +670,7 @@ function vClaim() {
     <section class="group"><div class="group-title">发票 / 凭证<span class="right">${c.files.length} 个文件</span></div>
       <div class="card card-pad">${c.files.length ? `<div class="photos-grid lg">${thumbsHtml(c.files)}</div>` : `<span class="muted">没有附发票</span>`}</div></section>
     <section class="group"><div class="card">
-      ${kv("报销人", esc(c.userName))}${kv("审批人", c.approverName ? esc(c.approverName) : "等待管理员审批")}${kv("发生日期", fmtDateFull(c.spentOn))}
+      ${kv("报销人", esc(c.userName))}${kv("审批人", c.approverName ? esc(c.approverName) : esc("等待" + approverName() + "审批"))}${kv("发生日期", fmtDateFull(c.spentOn))}
       ${kv("提交时间", fmtStamp(c.createdAt))}${c.decidedAt ? kv(c.status === "rejected" ? "驳回时间" : "审批时间", fmtStamp(c.decidedAt)) : ""}
     </div></section>
     ${claimActionsHtml(c)}
@@ -678,7 +681,7 @@ function vClaim() {
 function apCardHtml(c) {
   const st = STATUS[c.status];
   const acts = c.status === "pending"
-    ? `<div class="ap-acts"><button class="btn ghost danger" onclick="A.reject('${c.id}')">驳回</button><button class="btn" onclick="A.approve('${c.id}')">${icon("check")}通过</button></div>`
+    ? (state.canAct ? `<div class="ap-acts"><button class="btn ghost danger" onclick="A.reject('${c.id}')">驳回</button><button class="btn" onclick="A.approve('${c.id}')">${icon("check")}通过</button></div>` : "")
     : `<div class="ap-status"><span class="tag ${st[1]}">${st[0]}</span><span>${fmtTime(c.decidedAt)}${c.rejectReason ? " · " + esc(c.rejectReason) : ""}</span>
         ${c.approverName ? `<span class="ap-approver">审批人 ${esc(c.approverName)}</span>` : ""}</div>`;
   return `<article class="card ap-card">
@@ -697,12 +700,13 @@ function vApprove() {
   const seg = `<div class="seg">
     <button class="${a.tab === "pending" ? "on" : ""}" onclick="A.apTab('pending')">待审批${state.counts.toApprove ? ` <span class="seg-n">${state.counts.toApprove}</span>` : ""}</button>
     <button class="${a.tab === "done" ? "on" : ""}" onclick="A.apTab('done')">已处理</button></div>`;
+  // 管理员看得到所有单子和发票，但通过/驳回的按钮只有审批人才有（不另外写提示，按钮没有就是没权限）
   if (!a.list) return seg + loadingHtml();
   if (!a.list.length) {
     return seg + (a.tab === "pending" ? emptyHtml("approve", "没有待审批的报销") : emptyHtml("approve", "还没有处理过的报销"));
   }
   const top = a.tab === "pending" ? `<div class="bar-top"><span>${a.list.length} 笔 · 合计 <b>${money(sumOf(a.list))}</b></span>
-    ${a.list.length > 1 ? `<button class="act-btn" onclick="A.approveAll()">${icon("check")}全部通过</button>` : ""}</div>` : "";
+    ${a.list.length > 1 && state.canAct ? `<button class="act-btn" onclick="A.approveAll()">${icon("check")}全部通过</button>` : ""}</div>` : "";
   return seg + top + `<div class="ap-list">${a.list.map(apCardHtml).join("")}</div>`;
 }
 
@@ -731,7 +735,7 @@ function personHtml(p) {
         <tbody>${rows}<tr class="sum"><td colspan="4">汇总</td><td class="r">${money(p.amount)}</td><td></td></tr></tbody>
       </table></div>
       <div class="p-acts"><span class="p-total">小计 <b>${money(p.amount)}</b></span>
-        <button class="btn mini" data-uid="${esc(p.userId)}" onclick="A.settle(this.getAttribute('data-uid'))">${icon("check")}${esc(p.userName)} 已报销</button></div>
+        ${state.canAct ? `<button class="btn mini" data-uid="${esc(p.userId)}" onclick="A.settle(this.getAttribute('data-uid'))">${icon("check")}${esc(p.userName)} 已报销</button>` : ""}</div>
     </div>` : ""}
   </div>`;
 }
@@ -749,7 +753,7 @@ function vStats() {
     <div class="stat-sub">${d.count} 笔 · ${d.people.length} 人${d.scope === "mine" ? " · 只含你审批通过的" : ""}</div>
     ${d.count ? catBarHtml(d.byCategory, d.total, "catbar") + legend : ""}
     ${d.pending.count ? `<div class="note warn">另有 ${d.pending.count} 笔待审批（${money(d.pending.amount)}）还没算进来</div>` : ""}
-    ${d.count ? `<div class="stat-acts"><button class="btn" onclick="A.settle('')">${icon("check")}全部已报销</button>
+    ${d.count ? `<div class="stat-acts">${state.canAct ? `<button class="btn" onclick="A.settle('')">${icon("check")}全部已报销</button>` : ""}
       <button class="btn ghost" onclick="A.exportStats()">${icon("download")}导出明细</button></div>` : ""}
   </section>`;
   const people = d.people.length
@@ -765,7 +769,7 @@ function settlementsHtml() {
     <div class="row-main"><div class="row-label">${esc(x.payees)}</div>
       <div class="row-sub">${fmtStamp(x.createdAt)} · ${x.count} 笔 · ${esc(x.by)} 确认${x.kept ? ` · 还保留着 ${x.kept} 笔记录` : ""}</div></div>
     <div class="row-value num">${money(x.amount)}</div>
-    ${x.kept ? `<button class="act-btn danger" onclick="A.purgeSettlement('${x.id}')">删除记录</button>` : ""}</div>`).join("")}</div></section>`;
+    ${x.kept && state.canAct ? `<button class="act-btn danger" onclick="A.purgeSettlement('${x.id}')">删除记录</button>` : ""}</div>`).join("")}</div></section>`;
 }
 function fileNameFromDisposition(h) {
   const m = /filename\*=UTF-8''([^;]+)/i.exec(h || "");
@@ -822,6 +826,12 @@ function vMine() {
       ${push}
       ${isStandalone() ? "" : row("install", "#34C759", isMobileDevice() ? "安装到手机" : "安装到电脑", "像 App 一样从桌面打开", `<span class="chev">${icon("chev")}</span>`, "A.install()")}
     </div></section>
+    ${m.isAdmin ? `<section class="group"><div class="group-title">管理</div><div class="card">
+      ${row("approve", "#1C4E9D", "审批人",
+        state.approver ? "负责审批所有人的报销、确认已报销" : "还没任命，暂时由你自己审批",
+        `<span class="row-value">${esc(state.approver ? state.approver.name : "未任命")}</span><span class="chev">${icon("chev")}</span>`,
+        "A.pickApprover()")}
+    </div></section>` : ""}
     <section class="group"><div class="group-title">账号</div><div class="card"><div class="row-item"><div class="row-main">
       <div class="row-sub">账号跟「跟单系统」通用。改密码、新增或删除员工，请到跟单系统里操作。</div></div></div></div></section>
     <section class="group"><div class="card"><button class="row-item tap danger-row" onclick="A.logout()"><div class="row-main"><div class="row-label">退出登录</div></div></button></div></section>`;
@@ -844,12 +854,17 @@ async function refreshPushState() {
 }
 
 /* ================= 轮询角标 ================= */
-function applyMe(r) { state.me = r.user; state.counts = r.counts; state.canStats = r.canStats; state.canApprove = !!r.canApprove; }
+function applyMe(r) {
+  state.me = r.user; state.counts = r.counts;
+  state.canView = !!r.canView; state.canAct = !!r.canAct; state.approver = r.approver || null;
+}
 async function refreshCounts() {
   if (!state.token || document.hidden) return;
   try {
     const r = await api("GET", "/me");
-    const changed = r.counts.toApprove !== state.counts.toApprove || r.counts.unread !== state.counts.unread || !!r.canApprove !== state.canApprove;
+    const changed = r.counts.toApprove !== state.counts.toApprove || r.counts.unread !== state.counts.unread
+      || !!r.canView !== state.canView || !!r.canAct !== state.canAct
+      || (r.approver ? r.approver.id : "") !== (state.approver ? state.approver.id : "");
     applyMe(r);
     if (!changed || modalState) return;
     if (route.v === "approve" && state.approvals.tab === "pending") await loadView("approve").catch(() => { });
@@ -900,7 +915,7 @@ const A = {
     state.mine = state.approvers = state.notifs = state.claim = state.settlements = null;
     state.approvals = { tab: "pending", list: null };
     state.stats = { month: "", data: null, open: {} };
-    state.counts = { toApprove: 0, unread: 0 }; state.canStats = false; state.canApprove = false; state.lastExport = null;
+    state.counts = { toApprove: 0, unread: 0 }; state.canView = false; state.canAct = false; state.approver = null; state.lastExport = null;
     lsSet(TOKEN_KEY, null);
     backStack = []; route = { v: "home", id: null };
     closeModal(); lightbox = null; renderLightbox();
@@ -1018,7 +1033,7 @@ const A = {
     try {
       const r = await apiUpload(f.id ? "PUT" : "POST", f.id ? "/claims/" + f.id : "/claims", fd,
         p => { if (btn) btn.textContent = p >= 1 ? "保存中…" : `上传中 ${Math.round(p * 100)}%`; });
-      toast(r.claim.status === "approved" ? "已记录（直接通过）" : "已提交，等待管理员审批");
+      toast(r.claim.status === "approved" ? "已记录（直接通过）" : `已提交，等待${approverName()}审批`);
       if (f.id) state.claim = r.claim;
       goBack();
     } catch (e) {
@@ -1026,6 +1041,30 @@ const A = {
       if (btn) { btn.disabled = false; btn.textContent = submitLabel(); }
       toast(errMsg(e, "提交失败"));
     }
+  },
+  /* ---- 任命审批人（仅管理员） ---- */
+  async pickApprover() {
+    let d;
+    try { d = await api("GET", "/approver"); }
+    catch (e) { toast(errMsg(e, "打不开名单")); return; }
+    const cur = d.approver ? d.approver.id : "";
+    const opt = (id, name, sub) => `<label class="pick"><input type="radio" name="bx-ap" value="${esc(id)}"${id === cur ? " checked" : ""}>
+      <span class="pick-main"><span class="pick-name">${esc(name)}</span>${sub ? `<span class="pick-sub">${esc(sub)}</span>` : ""}</span></label>`;
+    const list = [opt("", "先不任命", "由管理员自己审批")].concat(d.staff.map(u => opt(u.id, u.name, u.roleLabel))).join("");
+    modal({
+      title: "谁负责审批报销？", okText: "保存",
+      html: `<div class="m-body">全公司只有一个审批人。被任命的人能审批、确认已报销；你以后只能查看。</div>
+        <div class="pick-list">${list}</div>`,
+      onOk: async () => {
+        const el = document.querySelector('input[name="bx-ap"]:checked');
+        const id = el ? el.value : cur;
+        if (id === cur) return;
+        const r = await api("PUT", "/approver", { userId: id });
+        toast(r.approver ? `已任命 ${r.approver.name} 为审批人` : "已取消任命，暂时由你审批");
+        await refreshCounts();
+        render();
+      }
+    });
   },
   deleteClaim(id) {
     modal({

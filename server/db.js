@@ -10,6 +10,7 @@
  *
  * 发票图片存磁盘 DATA_DIR/bx_files/<报销单id>/<文件id>.<后缀>，库里只记文件清单。
  * 确认「已报销」后先标记为已报销，再由操作的人决定要不要把记录和图片删掉（删了就不占空间）。
+ * settings 表存本系统自己的设置，目前只有一条：管理员任命的审批人 approver_id。
  */
 const { DatabaseSync } = require("node:sqlite");
 const bcrypt = require("bcryptjs");
@@ -91,6 +92,9 @@ db.exec(`
     fail_count INTEGER NOT NULL DEFAULT 0
   );
   CREATE INDEX IF NOT EXISTS idx_push_user ON push_subscriptions(user_id);
+
+  -- 系统设置：目前只有 approver_id（管理员任命的审批人，空 = 还没任命）
+  CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 `);
 
 // 迁移：第一版上线时 claims 还没有这几列（老库 CREATE TABLE IF NOT EXISTS 不会补列）
@@ -110,6 +114,12 @@ function tx(fn) {
   try { const r = fn(); db.exec("COMMIT"); return r; }
   catch (e) { db.exec("ROLLBACK"); throw e; }
 }
+
+const settings = {
+  get: (k) => { const r = db.prepare("SELECT value FROM settings WHERE key = ?").get(k); return r ? r.value : ""; },
+  set: (k, v) => db.prepare("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+    .run(k, String(v == null ? "" : v))
+};
 
 /* ================= 跟单系统的库（员工账号，只读） ================= */
 function openGendan() {
@@ -178,4 +188,4 @@ function cleanup() {
 cleanup();
 setInterval(cleanup, 6 * 3600 * 1000).unref();
 
-module.exports = { db, tx, uid, users, DATA_DIR, FILE_DIR, TMP_DIR };
+module.exports = { db, tx, uid, users, settings, DATA_DIR, FILE_DIR, TMP_DIR };

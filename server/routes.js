@@ -8,7 +8,9 @@
  *
  * 谁能做什么：
  *   - 所有员工：提交报销；看、改、删自己没通过的单（已通过/已报销的不能再改/删，免得统计对不上）
- *   - 审批人（APPROVER_ROLES，默认 admin）：审批所有人的单、看月底统计、确认已报销、删除报销记录
+ *   - 审批人（全公司一个，管理员任命）：审批所有人的单、确认已报销、删除报销记录；自己提交的直接算通过
+ *   - 管理员：能看审批页和月底统计（包括别人的单和发票），但不能审批、不能确认已报销——只读。
+ *     还没任命审批人时管理员暂时兼任，任命之后管理员就只剩「看」。任命入口在「我的 → 审批人」。
  *   审批/统计相关的接口对其他人一律 403，前端也根本不显示这些入口。
  *
  * "看到的必须就是现在的"：审批和确认已报销时，前端带上页面上每张单的版本号（updated_at），
@@ -46,13 +48,25 @@ const nextVersion = (r) => Math.max(Date.now(), versionOf(r) + 1);
 /* ---------------- 权限 ---------------- */
 const OPEN = (r) => r.status === "pending" || r.status === "rejected";
 const isOwner = (u, r) => r.user_id === u.id;
-const canView = (u, r) => isOwner(u, r) || A.isApprover(u);
+const canView = (u, r) => isOwner(u, r) || A.canViewApprovals(u);
 const canEdit = (u, r) => isOwner(u, r) && OPEN(r);
-const canDelete = (u, r) => (isOwner(u, r) && OPEN(r)) || A.isAdmin(u);
+const canDelete = (u, r) => (isOwner(u, r) && OPEN(r)) || A.isApprover(u);
 const canDecide = (u, r) => A.isApprover(u) && r.status !== "settled";
-const canSettle = (u, r) => r.status === "approved" && A.isApprover(u);
+const settleable = (r) => r.status === "approved";
+const canSettle = (u, r) => settleable(r) && A.isApprover(u);
+// 管理员不是审批人时点到了要操作的接口：告诉他这是只读，别以为是坏了
+const notApproverMsg = (u) => (A.isAdmin(u) ? "你现在只能查看，审批和报销要由审批人来操作" : "只有审批人可以操作");
 function approverRequired(req, res, next) {
-  if (!A.isApprover(req.user)) return res.status(403).json({ error: "只有管理员可以操作" });
+  if (!A.isApprover(req.user)) return res.status(403).json({ error: notApproverMsg(req.user) });
+  next();
+}
+// 只看不改的接口（审批列表、统计、结清记录、导出）：审批人和管理员都放行
+function approvalViewRequired(req, res, next) {
+  if (!A.canViewApprovals(req.user)) return res.status(403).json({ error: "没有权限" });
+  next();
+}
+function adminRequired(req, res, next) {
+  if (!A.isAdmin(req.user)) return res.status(403).json({ error: "只有管理员可以操作" });
   next();
 }
 const approverIds = () => users.active().filter(A.isApprover).map((x) => x.id);
@@ -117,12 +131,48 @@ router.post("/login", async (req, res, next) => {
   } catch (e) { next(e); }
 });
 
+// canView：看得到审批/统计两个入口（审批人 + 管理员）；canAct：真能审批、确认已报销（只有审批人）
 router.get("/me", A.authRequired, (req, res) => {
   const u = req.user;
-  const approver = A.isApprover(u);
-  const toApprove = approver ? db.prepare("SELECT COUNT(*) c FROM claims WHERE status='pending'").get().c : 0;
+  const canAct = A.isApprover(u), canView = A.canViewApprovals(u);
+  const toApprove = canView ? db.prepare("SELECT COUNT(*) c FROM claims WHERE status='pending'").get().c : 0;
   const unread = db.prepare("SELECT COUNT(*) c FROM notifications WHERE user_id=? AND read_at IS NULL").get(u.id).c;
-  res.json({ user: A.userPublic(u), counts: { toApprove, unread }, canApprove: approver, canStats: approver });
+  const a = A.approver();
+  res.json({ user: A.userPublic(u), counts: { toApprove, unread }, canView, canAct,
+    approver: a ? { id: a.id, name: a.name } : null });
+});
+
+/* ---------------- 任命审批人（仅管理员） ---------------- */
+// 全公司只有一个审批人。userId 传空表示取消任命，回到「管理员暂时兼任」。
+router.get("/approver", A.authRequired, adminRequired, (req, res) => {
+  const a = A.approver();
+  res.json({
+    approver: a ? { id: a.id, name: a.name } : null,
+    staff: users.active().map((u) => ({ id: u.id, name: u.name, roleLabel: A.roleLabel(u) }))
+  });
+});
+
+router.put("/approver", A.authRequired, adminRequired, (req, res) => {
+  const id = String((req.body || {}).userId || "").trim();
+  let u = null;
+  if (id) {
+    u = users.byId(id);
+    if (!u || u.deleted) throw bad("这个员工不存在或已经离职了");
+  }
+  const before = A.approver();
+  const beforeId = before ? before.id : "";
+  if (beforeId === id) return res.json({ approver: u ? { id: u.id, name: u.name } : null });
+  A.setApprover(id);
+  const whoNow = u ? u.name : req.user.name;
+  if (u && u.id !== req.user.id) {
+    notify([u.id], `${req.user.name} 任命你为报销审批人，以后由你审批和确认报销`, null,
+      { title: "你成了报销审批人", url: "/?v=approve", tag: "bx-approver" });
+  }
+  if (before && beforeId !== req.user.id && beforeId !== id) {
+    notify([beforeId], `报销审批人已改为 ${whoNow}，你不再负责审批`, null,
+      { title: "审批权限有变动", url: "/?v=home", tag: "bx-approver" });
+  }
+  res.json({ approver: u ? { id: u.id, name: u.name } : null });
 });
 
 /* ---------------- 提交 / 修改 / 删除 ---------------- */
@@ -279,8 +329,8 @@ router.get("/claims/mine", A.authRequired, (req, res) => {
   res.json({ list: rows.map((r) => claimPublic(r, req.user)) });
 });
 
-// 审批页（仅审批人）：tab=pending 所有待审批的（先提交的在前）；tab=done 已处理的
-router.get("/claims/approvals", A.authRequired, approverRequired, (req, res) => {
+// 审批页（审批人 + 管理员只读）：tab=pending 所有待审批的（先提交的在前）；tab=done 已处理的
+router.get("/claims/approvals", A.authRequired, approvalViewRequired, (req, res) => {
   const pending = req.query.tab !== "done";
   const rows = pending
     ? db.prepare("SELECT * FROM claims WHERE status='pending' ORDER BY created_at ASC").all()
@@ -294,11 +344,11 @@ router.get("/claims/:id", A.authRequired, (req, res) => {
   res.json({ claim: claimPublic(r, req.user) });
 });
 
-/* ---------------- 审批（仅审批人） ---------------- */
+/* ---------------- 审批（只有审批人能操作，管理员只能看） ---------------- */
 const STALE_MSG = "这张单刚被修改过（金额或内容可能变了），请刷新后重新查看再审批";
 function approve(me, r, version) {
   if (r.status === "settled") throw bad("这张单已经报销了");
-  if (!canDecide(me, r)) throw bad("只有管理员可以审批", 403);
+  if (!canDecide(me, r)) throw bad(notApproverMsg(me), 403);
   if (Number(version) !== versionOf(r)) throw bad(STALE_MSG, 409);
   if (r.status === "approved") return false;
   const v = nextVersion(r);
@@ -336,7 +386,7 @@ router.post("/claims/:id/reject", A.authRequired, (req, res) => {
   const r = getClaim(req.params.id);
   if (!r || !canView(me, r)) throw bad("报销单不存在或已删除", 404);
   if (r.status === "settled") throw bad("这张单已经报销了，不能再驳回");
-  if (!canDecide(me, r)) throw bad("只有管理员可以审批", 403);
+  if (!canDecide(me, r)) throw bad(notApproverMsg(me), 403);
   if (r.status === "rejected") return res.json({ claim: claimPublic(r, me) });
   const reason = String((req.body || {}).reason || "").trim().slice(0, 200);
   const v = nextVersion(r);
@@ -349,8 +399,8 @@ router.post("/claims/:id/reject", A.authRequired, (req, res) => {
   res.json({ claim: claimPublic(getClaim(r.id), me) });
 });
 
-/* ---------------- 月底统计 / 导出 / 已报销（仅审批人） ---------------- */
-router.get("/stats", A.authRequired, approverRequired, (req, res) => {
+/* ---------------- 月底统计 / 导出 / 已报销（管理员能看，只有审批人能确认报销） ---------------- */
+router.get("/stats", A.authRequired, approvalViewRequired, (req, res) => {
   const me = req.user;
   const q = req.query.month;
   const month = typeof q === "string" && /^\d{4}-\d{2}$/.test(q) ? q : "";
@@ -386,11 +436,11 @@ router.get("/stats", A.authRequired, approverRequired, (req, res) => {
 });
 
 // 导出明细：一个 Excel 文件，发票图片直接嵌在表格里，不影响任何数据
-router.post("/export", A.authRequired, approverRequired, async (req, res, next) => {
+router.post("/export", A.authRequired, approvalViewRequired, async (req, res, next) => {
   try {
     const ids = idList((req.body || {}).ids);
     if (!ids.length) throw bad("没有要导出的单子");
-    const rows = db.prepare(`SELECT * FROM claims WHERE id IN (${inList(ids)})`).all(...ids).filter((r) => canSettle(req.user, r));
+    const rows = db.prepare(`SELECT * FROM claims WHERE id IN (${inList(ids)})`).all(...ids).filter(settleable);
     if (!rows.length) throw bad("这些单子已经报销或还没通过审批");
     const out = await buildExport(rows);
     res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
@@ -440,7 +490,7 @@ router.post("/settle", A.authRequired, approverRequired, (req, res) => {
   res.json({ id: sid, count: rows.length, amount: cents, files: rows.reduce((s, r) => s + filesOf(r).length, 0) });
 });
 
-router.get("/settlements", A.authRequired, approverRequired, (req, res) => {
+router.get("/settlements", A.authRequired, approvalViewRequired, (req, res) => {
   const rows = db.prepare(`SELECT s.*, (SELECT COUNT(*) FROM claims c WHERE c.settlement_id = s.id) kept
     FROM settlements s ORDER BY s.created_at DESC LIMIT 30`).all();
   res.json({

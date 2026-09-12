@@ -4,7 +4,9 @@
  * 用临时数据目录 + 随机端口启动服务端（NODE_ENV=test 会造一个假的跟单系统员工库），
  * 把「提交 → 管理员审批 → 统计 → 确认已报销 → 选择删除记录」整条流程和权限边界都走一遍，最后自动清理。
  * 不碰真实的 data/ 目录，也不碰跟单系统的库。
- * 假账号：吴管理(admin，唯一审批人) 张三(业务员) 李四(业务主管) 王五(下厂员) 已离职(deleted)
+ * 假账号：吴管理(admin) 张三(业务员) 李四(业务主管) 王五(下厂员) 已离职(deleted)
+ * 审批人由管理员任命，全公司只有一个；还没任命时管理员暂时兼任——前面的测试都跑在「没任命」这个状态下，
+ * 最后一个测试专门验证任命之后的权限：审批人能操作，管理员只能看。
  */
 const { spawn } = require("child_process");
 const assert = require("assert/strict");
@@ -19,7 +21,6 @@ const DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "baoxiao-test-"));
 
 const env = Object.assign({}, process.env, { NODE_ENV: "test", PORT: String(PORT), DATA_DIR });
 delete env.GENDAN_DB;
-delete env.APPROVER_ROLES;
 const server = spawn(process.execPath, [path.join(__dirname, "..", "server", "index.js")], { env, stdio: ["ignore", "pipe", "pipe"] });
 let serverLog = "";
 server.stdout.on("data", (d) => { serverLog += d; });
@@ -79,21 +80,26 @@ test("登录：密码错、离职账号都拒绝；正确账号拿到 token", as
   assert.equal((await apiCall("GET", "/me")).status, 401);
 });
 
-test("/me：只有管理员能审批/看统计，业务员、主管都不能", async () => {
+test("/me：还没任命审批人时管理员兼任，业务员、主管都进不去审批和统计", async () => {
   const z = (await apiCall("GET", "/me", { token: T.zhang })).data;
   assert.equal(z.user.name, "张三");
   assert.equal(z.user.roleLabel, "业务员");
-  assert.equal(z.canApprove, false);
-  assert.equal(z.canStats, false);
-  assert.equal((await apiCall("GET", "/me", { token: T.li })).data.canApprove, false, "主管也不是审批人");
+  assert.equal(z.canView, false);
+  assert.equal(z.canAct, false);
+  assert.equal((await apiCall("GET", "/me", { token: T.li })).data.canView, false, "主管也不是审批人");
   const a = (await apiCall("GET", "/me", { token: T.admin })).data;
-  assert.equal(a.canApprove, true);
+  assert.equal(a.canView, true);
+  assert.equal(a.canAct, true, "还没任命，管理员暂时兼任审批人");
+  assert.equal(a.approver, null, "还没任命");
   assert.equal(a.user.isApprover, true);
+  assert.equal(a.user.isAdmin, true);
   for (const p of ["/claims/approvals", "/stats", "/settlements"]) {
     assert.equal((await apiCall("GET", p, { token: T.zhang })).status, 403, p);
     assert.equal((await apiCall("GET", p, { token: T.li })).status, 403, p);
   }
   assert.equal((await apiCall("GET", "/approvers", { token: T.zhang })).status, 404, "不再有选审批人的接口");
+  assert.equal((await apiCall("GET", "/approver", { token: T.zhang })).status, 403, "任命只有管理员能碰");
+  assert.equal((await apiCall("PUT", "/approver", { token: T.li, json: { userId: "u_li" } })).status, 403);
 });
 
 test("提交报销：不用选审批人，金额按分存、只收图片和 PDF、中文文件名不乱码、通知管理员", async () => {
@@ -364,6 +370,78 @@ test("登录限流：同一个手机号连续输错 8 次后锁 15 分钟，不�
   }
   assert.equal((await apiCall("POST", "/login", { json: { phone: "13899999999", password: "x" } })).status, 429);
   assert.equal((await apiCall("POST", "/login", { json: { phone: "13800000001", password: "123456" } })).status, 200);
+});
+
+test("任命审批人：被任命的人能审批，管理员只剩查看", async () => {
+  const me = (t) => apiCall("GET", "/me", { token: t }).then((r) => r.data);
+
+  // 候选名单是跟单系统里的在职员工，离职的不在里面
+  const lst = (await apiCall("GET", "/approver", { token: T.admin })).data;
+  assert.equal(lst.approver, null);
+  assert.ok(lst.staff.some((u) => u.id === "u_zhang" && u.name === "张三" && u.roleLabel === "业务员"));
+  assert.ok(!lst.staff.some((u) => u.id === "u_gone"), "离职的不能被任命");
+  assert.equal((await apiCall("PUT", "/approver", { token: T.admin, json: { userId: "u_gone" } })).status, 400);
+  assert.equal((await apiCall("PUT", "/approver", { token: T.admin, json: { userId: "不存在" } })).status, 400);
+
+  // 任命张三
+  const set = await apiCall("PUT", "/approver", { token: T.admin, json: { userId: "u_zhang" } });
+  assert.equal(set.status, 200);
+  assert.deepEqual(set.data.approver, { id: "u_zhang", name: "张三" });
+  const note = (await apiCall("GET", "/notifications", { token: T.zhang })).data.list[0];
+  assert.match(note.text, /任命你为报销审批人/);
+
+  // 张三现在能审批能操作；管理员看得到但不能操作
+  const z = await me(T.zhang), a = await me(T.admin);
+  assert.equal(z.canView, true); assert.equal(z.canAct, true); assert.equal(z.user.isApprover, true);
+  assert.equal(a.canView, true, "管理员还是看得到审批和统计");
+  assert.equal(a.canAct, false, "但管理员不能再操作");
+  assert.deepEqual(a.approver, { id: "u_zhang", name: "张三" });
+  assert.equal((await me(T.li)).canView, false, "别人还是进不去");
+
+  // 只读的接口两个人都能开，别人还是 403
+  for (const p of ["/claims/approvals", "/stats", "/settlements"]) {
+    assert.equal((await apiCall("GET", p, { token: T.admin })).status, 200, "管理员能看 " + p);
+    assert.equal((await apiCall("GET", p, { token: T.zhang })).status, 200, "审批人能看 " + p);
+    assert.equal((await apiCall("GET", p, { token: T.li })).status, 403, p);
+  }
+
+  // 王五提交一笔：通知发给张三（不再发给管理员），管理员批不了，张三能批
+  const sub = await apiCall("POST", "/claims", { token: T.wang, form: claimForm({ category: "车费", amount: "8", spentOn: "2026-09-02" }) });
+  const c = sub.data.claim;
+  assert.equal(c.status, "pending");
+  assert.match((await apiCall("GET", "/notifications", { token: T.zhang })).data.list[0].text, /王五 提交了报销/);
+  const seenByAdmin = (await apiCall("GET", "/claims/" + c.id, { token: T.admin })).data.claim;
+  assert.equal(seenByAdmin.can.decide, false, "管理员的按钮要藏起来");
+  assert.equal(seenByAdmin.can.delete, false);
+  const denied = await apiCall("POST", `/claims/${c.id}/approve`, { token: T.admin, json: { version: c.version } });
+  assert.equal(denied.status, 403);
+  assert.match(denied.data.error, /只能查看/);
+  assert.equal((await apiCall("POST", `/claims/${c.id}/reject`, { token: T.admin, json: {} })).status, 403);
+  assert.equal((await apiCall("POST", "/claims/approve-batch", { token: T.admin, json: { items: [{ id: c.id, version: c.version }] } })).status, 403);
+  const ok = await apiCall("POST", `/claims/${c.id}/approve`, { token: T.zhang, json: { version: c.version } });
+  assert.equal(ok.status, 200);
+  assert.equal(ok.data.claim.approverName, "张三");
+
+  // 确认已报销：管理员 403，张三可以；导出明细管理员仍然能用（只读）
+  const item = [{ id: c.id, version: ok.data.claim.version }];
+  assert.equal((await apiCall("POST", "/settle", { token: T.admin, json: { items: item } })).status, 403);
+  assert.equal((await apiCall("POST", "/export", { token: T.admin, json: { ids: [c.id] } })).status, 200, "管理员还能导出明细");
+  const st = await apiCall("POST", "/settle", { token: T.zhang, json: { items: item } });
+  assert.equal(st.status, 200);
+  assert.equal((await apiCall("POST", `/settlements/${st.data.id}/purge`, { token: T.admin })).status, 403);
+  assert.equal((await apiCall("POST", `/settlements/${st.data.id}/purge`, { token: T.zhang })).status, 200);
+
+  // 张三自己提交的直接算通过（他是审批人）
+  const own = await apiCall("POST", "/claims", { token: T.zhang, form: claimForm({ category: "餐费", amount: "3", spentOn: "2026-09-02" }) });
+  assert.equal(own.data.claim.status, "approved");
+  assert.equal(own.data.claim.approverName, "张三");
+
+  // 取消任命：管理员重新兼任
+  assert.equal((await apiCall("PUT", "/approver", { token: T.admin, json: {} })).status, 200);
+  assert.equal((await me(T.admin)).canAct, true);
+  assert.equal((await me(T.zhang)).canView, false);
+  assert.equal((await apiCall("GET", "/claims/approvals", { token: T.zhang })).status, 403);
+  await apiCall("DELETE", "/claims/" + own.data.claim.id, { token: T.admin });
 });
 
 test("前端静态资源：首页、manifest 不缓存、单页兜底", async () => {

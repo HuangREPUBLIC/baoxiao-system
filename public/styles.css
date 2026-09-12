@@ -463,6 +463,13 @@ table.tbl{border-collapse:collapse;width:100%;font-size:var(--fs-sm);font-varian
 .m-input{margin-top:14px}
 .m-actions{display:flex;gap:10px;margin-top:18px}
 .m-actions .btn{flex:1}
+.pick-list{margin-top:12px;max-height:44vh;overflow-y:auto;border:1px solid var(--line);border-radius:var(--radius-sm)}
+.pick{display:flex;align-items:center;gap:12px;padding:11px 13px;cursor:pointer;border-top:1px solid var(--line)}
+.pick:first-child{border-top:0}
+.pick input{width:19px;height:19px;flex:none;accent-color:var(--blue);margin:0}
+.pick-main{display:flex;flex-direction:column;gap:1px;min-width:0}
+.pick-name{font-size:var(--fs-sm);font-weight:500}
+.pick-sub{font-size:var(--fs-cap);color:var(--ink-2)}
 .settle-box{text-align:center;padding:2px 0 4px}
 .settle-sub{color:var(--ink-2);font-size:var(--fs-sub);margin-top:2px}
 .guide{text-align:left}
