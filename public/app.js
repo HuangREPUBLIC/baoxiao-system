@@ -34,7 +34,7 @@ const lsSet = (k, v) => { try { if (v === null) localStorage.removeItem(k); else
 /* ================= 状态 ================= */
 let state = {
   token: lsGet(TOKEN_KEY),
-  // canView：看得到审批/统计（审批人 + 管理员）；canAct：能真的审批、确认已报销（只有审批人）
+  // canView：看得到审批/统计（审批人 + 管理员 + 主管）；canAct：能真的审批、确认已报销（只有审批人）
   me: null, counts: { toApprove: 0, unread: 0 }, canView: false, canAct: false, approver: null,
   mine: null, mineFilter: "all",
   approvals: { tab: "pending", list: null },

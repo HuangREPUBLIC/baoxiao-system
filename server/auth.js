@@ -51,11 +51,14 @@ const isApprover = (u) => {
   const a = approver();
   return a ? u.id === a.id : isAdmin(u);
 };
-// 审批页/统计页的可见范围：审批人（能操作）+ 管理员（只读）
-const canViewApprovals = (u) => isApprover(u) || isAdmin(u);
+// 主管：跟单系统里岗位模板是"主管权限"的都算（业务主管、技术主管，以后新增的主管岗位也自动算上），
+// 认模板不认岗位名字——岗位管理里选了"主管权限"模板就算数，改名字不用改这里。
+const isSupervisor = (u) => (roleOf(u) || {}).template === "supervisor";
+// 审批页/统计页的可见范围：审批人（能操作）+ 管理员 + 主管（只读，不能审批/确认报销/删记录）
+const canViewApprovals = (u) => isApprover(u) || isAdmin(u) || isSupervisor(u);
 
 const userPublic = (u) => ({ id: u.id, name: u.name, phone: u.phone, role: u.role,
-  roleLabel: roleLabel(u), isAdmin: isAdmin(u), isApprover: isApprover(u) });
+  roleLabel: roleLabel(u), isAdmin: isAdmin(u), isSupervisor: isSupervisor(u), isApprover: isApprover(u) });
 
 function authRequired(req, res, next) {
   const h = req.headers.authorization || "";
@@ -90,5 +93,5 @@ function verifyFileSig(claimId, fileId, exp, sig) {
 
 module.exports = {
   verifyPassword, signToken, hmac, userPublic, authRequired, roleLabel,
-  isAdmin, isApprover, canViewApprovals, approver, setApprover, signedFileUrl, verifyFileSig
+  isAdmin, isSupervisor, isApprover, canViewApprovals, approver, setApprover, signedFileUrl, verifyFileSig
 };

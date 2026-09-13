@@ -4,9 +4,9 @@
  * 用临时数据目录 + 随机端口启动服务端（NODE_ENV=test 会造一个假的跟单系统员工库），
  * 把「提交 → 管理员审批 → 统计 → 确认已报销 → 选择删除记录」整条流程和权限边界都走一遍，最后自动清理。
  * 不碰真实的 data/ 目录，也不碰跟单系统的库。
- * 假账号：吴管理(admin) 张三(业务员) 李四(业务主管) 王五(下厂员) 已离职(deleted)
+ * 假账号：吴管理(admin) 张三(业务员) 李四(业务主管，岗位模板 template=supervisor) 王五(下厂员) 已离职(deleted)
  * 审批人由管理员任命，全公司只有一个；还没任命时管理员暂时兼任——前面的测试都跑在「没任命」这个状态下，
- * 最后一个测试专门验证任命之后的权限：审批人能操作，管理员只能看。
+ * 最后一个测试专门验证任命之后的权限：审批人能操作，管理员和主管（业务主管/技术主管这类岗位模板）只能看。
  */
 const { spawn } = require("child_process");
 const assert = require("assert/strict");
@@ -80,13 +80,17 @@ test("登录：密码错、离职账号都拒绝；正确账号拿到 token", as
   assert.equal((await apiCall("GET", "/me")).status, 401);
 });
 
-test("/me：还没任命审批人时管理员兼任，业务员、主管都进不去审批和统计", async () => {
+test("/me：还没任命审批人时管理员兼任；主管默认能看审批/统计但不能操作，业务员看不到", async () => {
   const z = (await apiCall("GET", "/me", { token: T.zhang })).data;
   assert.equal(z.user.name, "张三");
   assert.equal(z.user.roleLabel, "业务员");
   assert.equal(z.canView, false);
   assert.equal(z.canAct, false);
-  assert.equal((await apiCall("GET", "/me", { token: T.li })).data.canView, false, "主管也不是审批人");
+  const li = (await apiCall("GET", "/me", { token: T.li })).data;
+  assert.equal(li.user.roleLabel, "业务主管");
+  assert.equal(li.user.isSupervisor, true);
+  assert.equal(li.canView, true, "主管默认能看，不用等任命");
+  assert.equal(li.canAct, false, "但主管不能审批、不能确认已报销");
   const a = (await apiCall("GET", "/me", { token: T.admin })).data;
   assert.equal(a.canView, true);
   assert.equal(a.canAct, true, "还没任命，管理员暂时兼任审批人");
@@ -95,10 +99,12 @@ test("/me：还没任命审批人时管理员兼任，业务员、主管都进�
   assert.equal(a.user.isAdmin, true);
   for (const p of ["/claims/approvals", "/stats", "/settlements"]) {
     assert.equal((await apiCall("GET", p, { token: T.zhang })).status, 403, p);
-    assert.equal((await apiCall("GET", p, { token: T.li })).status, 403, p);
+    assert.equal((await apiCall("GET", p, { token: T.li })).status, 200, p + "（主管能看）");
   }
+  assert.equal((await apiCall("POST", "/export", { token: T.li, json: { ids: [] } })).status, 403, "导出还是只有审批人能做");
   assert.equal((await apiCall("GET", "/approvers", { token: T.zhang })).status, 404, "不再有选审批人的接口");
   assert.equal((await apiCall("GET", "/approver", { token: T.zhang })).status, 403, "任命只有管理员能碰");
+  assert.equal((await apiCall("GET", "/approver", { token: T.li })).status, 403, "主管也不能任命审批人");
   assert.equal((await apiCall("PUT", "/approver", { token: T.li, json: { userId: "u_li" } })).status, 403);
 });
 
@@ -157,11 +163,12 @@ test("参数校验：金额格式、日期必须真实且不是未来、文件�
   assert.equal(mine.length, 1, "校验失败的不能留下单子");
 });
 
-test("权限：别的员工看不到、只有管理员能批", async () => {
+test("权限：别的员工看不到、主管能看但批不了、只有管理员能批", async () => {
   assert.equal((await apiCall("GET", "/claims/" + T.c1.id, { token: T.wang })).status, 404);
-  assert.equal((await apiCall("GET", "/claims/" + T.c1.id, { token: T.li })).status, 404);
+  assert.equal((await apiCall("GET", "/claims/" + T.c1.id, { token: T.li })).status, 200, "主管能看别人的单");
   assert.equal((await apiCall("POST", `/claims/${T.c1.id}/approve`, { token: T.wang, json: { version: T.c1.version } })).status, 404);
   assert.equal((await apiCall("POST", `/claims/${T.c1.id}/approve`, { token: T.zhang, json: { version: T.c1.version } })).status, 403);
+  assert.equal((await apiCall("POST", `/claims/${T.c1.id}/approve`, { token: T.li, json: { version: T.c1.version } })).status, 403, "主管也不能批");
   assert.equal((await apiCall("POST", `/claims/${T.c1.id}/reject`, { token: T.zhang, json: {} })).status, 403);
   assert.equal((await apiCall("GET", "/claims/" + T.c1.id, { token: T.admin })).status, 200);
 });
@@ -396,13 +403,16 @@ test("任命审批人：被任命的人能审批，管理员只剩查看", async
   assert.equal(a.canView, true, "管理员还是看得到审批和统计");
   assert.equal(a.canAct, false, "但管理员不能再操作");
   assert.deepEqual(a.approver, { id: "u_zhang", name: "张三" });
-  assert.equal((await me(T.li)).canView, false, "别人还是进不去");
+  assert.equal((await me(T.li)).canView, true, "主管不受任命影响，一直能看");
+  assert.equal((await me(T.li)).canAct, false, "但主管还是不能操作");
+  assert.equal((await me(T.wang)).canView, false, "下厂员没有主管模板，还是进不去");
 
-  // 只读的接口两个人都能开，别人还是 403
+  // 只读的接口：管理员、审批人、主管都能开；普通员工还是 403
   for (const p of ["/claims/approvals", "/stats", "/settlements"]) {
     assert.equal((await apiCall("GET", p, { token: T.admin })).status, 200, "管理员能看 " + p);
     assert.equal((await apiCall("GET", p, { token: T.zhang })).status, 200, "审批人能看 " + p);
-    assert.equal((await apiCall("GET", p, { token: T.li })).status, 403, p);
+    assert.equal((await apiCall("GET", p, { token: T.li })).status, 200, "主管能看 " + p);
+    assert.equal((await apiCall("GET", p, { token: T.wang })).status, 403, p);
   }
 
   // 王五提交一笔：通知发给张三（不再发给管理员），管理员批不了，张三能批
