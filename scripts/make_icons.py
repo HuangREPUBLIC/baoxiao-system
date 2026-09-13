@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """生成 PWA 图标：public/app-icon.svg、icon-192.png、icon-512.png、icon-maskable.png、apple-touch-icon.png。
 
-图形跟计件跟踪/跟单系统同一家族：品牌蓝渐变圆角方块，中间是白色小票（底边锯齿）+ 蓝色 ¥。
+图形基础跟计件跟踪/跟单系统同一家族（白色小票 + ¥ 符号的渐变圆角方块），主色改成本系统专属的森林绿。
 改图形只改这里，然后跑一次：python3 scripts/make_icons.py（需要 Pillow）
 """
 import os
@@ -10,8 +10,8 @@ from PIL import Image, ImageDraw
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "public")
 S = 1024            # 先画 1024 再缩小，等于 4 倍超采样抗锯齿
 K = S / 512         # 设计稿坐标系是 512
-BLUE = (0x1C, 0x4E, 0x9D)
-STOPS = [(0.0, (0x1E, 0x63, 0xAE)), (0.55, (0x15, 0x3F, 0x72)), (1.0, (0x0E, 0x2F, 0x58))]
+BLUE = (0x15, 0x7A, 0x4C)   # 变量名沿用，现在其实是绿色（跟 CSS 的 --green 一致）
+STOPS = [(0.0, (0x1F, 0xAA, 0x6E)), (0.55, (0x15, 0x7A, 0x4C)), (1.0, (0x0A, 0x4A, 0x30))]
 
 RECEIPT_ZIGZAG = [(366, 420), (329.3, 396), (292.7, 420), (256, 396), (219.3, 420), (182.7, 396), (146, 420)]
 YEN_STROKES = [((206, 164), (256, 226)), ((306, 164), (256, 226)), ((256, 226), (256, 346)),
@@ -20,12 +20,12 @@ YEN_STROKES = [((206, 164), (256, 226)), ((306, 164), (256, 226)), ((256, 226), 
 SVG = """<svg viewBox="0 0 512 512" xmlns="http://www.w3.org/2000/svg" fill="none">
   <defs>
     <linearGradient id="bg" x1="60" y1="30" x2="440" y2="490" gradientUnits="userSpaceOnUse">
-      <stop stop-color="#1E63AE"/><stop offset=".55" stop-color="#153F72"/><stop offset="1" stop-color="#0E2F58"/>
+      <stop stop-color="#1FAA6E"/><stop offset=".55" stop-color="#157A4C"/><stop offset="1" stop-color="#0A4A30"/>
     </linearGradient>
   </defs>
   <rect width="512" height="512" rx="116" fill="url(#bg)"/>
   <path d="M170 92H342A24 24 0 0 1 366 116V420L329.3 396 292.7 420 256 396 219.3 420 182.7 396 146 420V116A24 24 0 0 1 170 92Z" fill="#fff"/>
-  <path d="M206 164 256 226 306 164M256 226V346M210 254H302M210 298H302" stroke="#1C4E9D" stroke-width="26" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M206 164 256 226 306 164M256 226V346M210 254H302M210 298H302" stroke="#157A4C" stroke-width="26" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>
 """
 

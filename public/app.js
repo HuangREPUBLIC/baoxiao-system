@@ -156,10 +156,10 @@ const icon = k => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" st
   stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[k] || ""}</svg>`;
 const APP_LOGO = `<svg viewBox="0 0 512 512" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
   <defs><linearGradient id="bx-lg" x1="60" y1="30" x2="440" y2="490" gradientUnits="userSpaceOnUse">
-    <stop stop-color="#1E63AE"/><stop offset=".55" stop-color="#153F72"/><stop offset="1" stop-color="#0E2F58"/></linearGradient></defs>
+    <stop stop-color="#1FAA6E"/><stop offset=".55" stop-color="#157A4C"/><stop offset="1" stop-color="#0A4A30"/></linearGradient></defs>
   <rect width="512" height="512" rx="116" fill="url(#bx-lg)"/>
   <path d="M170 92H342A24 24 0 0 1 366 116V420L329.3 396 292.7 420 256 396 219.3 420 182.7 396 146 420V116A24 24 0 0 1 170 92Z" fill="#fff"/>
-  <path d="M206 164 256 226 306 164M256 226V346M210 254H302M210 298H302" stroke="#1C4E9D" stroke-width="26" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M206 164 256 226 306 164M256 226V346M210 254H302M210 298H302" stroke="#157A4C" stroke-width="26" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>`;
 
 /* ================= API ================= */
@@ -822,12 +822,12 @@ function vMine() {
   return `<section class="card profile"><span class="avatar lg">${esc(initials(m.name))}</span>
       <div><div class="pf-name">${esc(m.name)}</div><div class="pf-sub">${esc(m.roleLabel || "")}${m.roleLabel ? " · " : ""}${esc(m.phone)}</div></div></section>
     <section class="group"><div class="card">
-      ${row("bell", "#1C4E9D", "通知", "", `${unread ? `<span class="badge">${cap99(unread)}</span>` : ""}<span class="chev">${icon("chev")}</span>`, "go('notifs')")}
+      ${row("bell", "#167A4C", "通知", "", `${unread ? `<span class="badge">${cap99(unread)}</span>` : ""}<span class="chev">${icon("chev")}</span>`, "go('notifs')")}
       ${push}
       ${isStandalone() ? "" : row("install", "#34C759", isMobileDevice() ? "安装到手机" : "安装到电脑", "像 App 一样从桌面打开", `<span class="chev">${icon("chev")}</span>`, "A.install()")}
     </div></section>
     ${m.isAdmin ? `<section class="group"><div class="group-title">管理</div><div class="card">
-      ${row("approve", "#1C4E9D", "审批人",
+      ${row("approve", "#167A4C", "审批人",
         state.approver ? "负责审批所有人的报销、确认已报销" : "还没任命，暂时由你自己审批",
         `<span class="row-value">${esc(state.approver ? state.approver.name : "未任命")}</span><span class="chev">${icon("chev")}</span>`,
         "A.pickApprover()")}
