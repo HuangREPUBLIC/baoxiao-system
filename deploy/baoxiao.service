@@ -1,7 +1,8 @@
 # systemd 服务：费用报销（baoxiao.glorytianjin.com）
 # 安装：cp deploy/baoxiao.service /etc/systemd/system/ && systemctl daemon-reload && systemctl enable --now baoxiao
 # ExecStart 里的 node 路径用 `which node` 的结果替换；WorkingDirectory 换成仓库实际位置。
-# 必须跟跟单系统用同一个系统用户跑（都是 root），否则读不了跟单系统的 /var/lib/daka/daka.db。
+# 首次启动做一次性员工数据迁移时，得跟跟单系统用同一个系统用户跑（都是 root），否则读不了
+# 跟单系统的 /var/lib/daka/daka.db；迁移完成后本系统自己管理员工，就不再需要这个前提了。
 # 写法跟服务器上的 jijian.service 一致（EnvironmentFile 读仓库里的 .env）。
 [Unit]
 Description=费用报销 baoxiao

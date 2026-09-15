@@ -3,14 +3,15 @@
  * 数据层：Node 内置的 node:sqlite（跟「跟单系统」同一套做法，不需要装数据库服务）。
  *
  * - 报销数据：DATA_DIR/baoxiao.db（本系统自己的库，启动时自动建表/迁移）。
- * - 员工账号：直接读「跟单系统」的库（GENDAN_DB，生产上是 /var/lib/daka/daka.db），
- *   只读打开——手机号、密码、岗位都跟跟单系统完全一致；员工的增删改、改密码仍在跟单系统里做，
- *   这里绝不写那个库，避免跟跟单系统抢写锁。
- * - 测试环境（NODE_ENV=test）：在 DATA_DIR 里造一个同结构的假跟单库，种几个测试账号。
+ * - 员工账号：2026-09 起本系统自己维护（users 表，在同一个 baoxiao.db 里），不再跟跟单系统共用库；
+ *   管理员和审批人在「我的 → 新增员工」里加人，手机号/密码/岗位从此在这里改，改跟单系统不影响这边。
+ *   老账号（切换前就存在的员工）第一次启动时会从跟单系统的库原样搬一份过来（密码哈希照抄，不用重设密码），
+ *   搬完之后就再也不碰那个库了——所以 GENDAN_DB 只在这一次迁移时用得上，迁完可以从 .env 里删掉。
+ * - 测试环境（NODE_ENV=test）：直接在 users 表里种几个测试账号，不用再造假的跟单库。
  *
  * 发票图片存磁盘 DATA_DIR/bx_files/<报销单id>/<文件id>.<后缀>，库里只记文件清单。
  * 确认「已报销」后先标记为已报销，再由操作的人决定要不要把记录和图片删掉（删了就不占空间）。
- * settings 表存本系统自己的设置，目前只有一条：管理员任命的审批人 approver_id。
+ * settings 表存本系统自己的设置：管理员任命的审批人 approver_id、员工岗位定义 roles。
  */
 const { DatabaseSync } = require("node:sqlite");
 const bcrypt = require("bcryptjs");
@@ -121,57 +122,101 @@ const settings = {
     .run(k, String(v == null ? "" : v))
 };
 
-/* ================= 跟单系统的库（员工账号，只读） ================= */
-function openGendan() {
-  if (process.env.NODE_ENV === "test") {
-    // 防呆：测试模式会造一个管理员密码 123456 的假员工库。生产的 .env 里一定配了 GENDAN_DB，
-    // 两个同时出现说明是把正式服务误开成了测试模式——直接拒绝启动，不能让假账号登进正式数据。
-    if (process.env.GENDAN_DB || !process.env.DATA_DIR) {
-      throw new Error("NODE_ENV=test 只能配合临时 DATA_DIR 使用，且不能同时设置 GENDAN_DB");
-    }
-    const p = path.join(DATA_DIR, "gendan_test.db");
-    const w = new DatabaseSync(p);
-    w.exec(`CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, name TEXT NOT NULL, phone TEXT NOT NULL,
-        password_hash TEXT NOT NULL, role TEXT NOT NULL, deleted INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
-      CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);`);
-    const hash = bcrypt.hashSync("123456", 4);
-    const seed = [
-      ["u_admin", "吴管理", "13800000000", "admin", 0],
-      ["u_zhang", "张三", "13800000001", "sales", 0],
-      ["u_li", "李四", "13800000002", "r_boss", 0],
-      ["u_wang", "王五", "13800000003", "follower", 0],
-      ["u_gone", "已离职", "13800000009", "sales", 1]
-    ];
-    for (const [id, name, phone, role, deleted] of seed) {
-      w.prepare("INSERT OR IGNORE INTO users VALUES(?,?,?,?,?,?,?)").run(id, name, phone, hash, role, deleted, Date.now());
-    }
-    w.prepare("INSERT OR IGNORE INTO settings VALUES('roles', ?)").run(JSON.stringify([
-      { k: "sales", label: "业务员", template: "sales" },
-      { k: "follower", label: "下厂员", template: "follower" },
-      { k: "r_boss", label: "业务主管", template: "supervisor" }
-    ]));
-    w.close();
-    return new DatabaseSync(p, { readOnly: true });
+/* ================= 员工账号（本系统自己的表） ================= */
+db.exec(`
+  CREATE TABLE IF NOT EXISTS users (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    phone TEXT NOT NULL,
+    password_hash TEXT NOT NULL,
+    role TEXT NOT NULL,
+    deleted INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_users_phone ON users(phone);
+`);
+
+function seedTestUsers() {
+  const hash = bcrypt.hashSync("123456", 4);
+  const seed = [
+    ["u_admin", "吴管理", "13800000000", "admin", 0],
+    ["u_zhang", "张三", "13800000001", "sales", 0],
+    ["u_li", "李四", "13800000002", "r_boss", 0],
+    ["u_wang", "王五", "13800000003", "follower", 0],
+    ["u_gone", "已离职", "13800000009", "sales", 1]
+  ];
+  for (const [id, name, phone, role, deleted] of seed) {
+    db.prepare("INSERT OR IGNORE INTO users(id,name,phone,password_hash,role,deleted,created_at) VALUES(?,?,?,?,?,?,?)")
+      .run(id, name, phone, hash, role, deleted, Date.now());
   }
+  settings.set("roles", JSON.stringify([
+    { k: "sales", label: "业务员", template: "sales" },
+    { k: "follower", label: "下厂员", template: "follower" },
+    { k: "r_boss", label: "业务主管", template: "supervisor" }
+  ]));
+}
+
+// 一次性迁移：users 表还空着（老版本升级上来）就把跟单系统当时的员工原样搬一份过来，
+// 账号 id、密码哈希都照抄，老账号密码不用重设。搬完之后 GENDAN_DB 就再也用不上了。
+function migrateFromGendanIfNeeded() {
+  if (db.prepare("SELECT COUNT(*) c FROM users").get().c > 0) return;
+  if (process.env.NODE_ENV === "test") { seedTestUsers(); return; }
   const p = process.env.GENDAN_DB || path.resolve(__dirname, "..", "..", "daka-system", "data", "daka.db");
   if (!fs.existsSync(p)) {
-    throw new Error(`找不到跟单系统的数据库 ${p} —— 请在 .env 里把 GENDAN_DB 设成跟单系统 daka.db 的完整路径`);
+    console.log("[migrate] 没找到跟单系统的库，本系统目前没有员工，请到「我的 → 新增员工」加第一个管理员账号");
+    return;
   }
-  console.log(`[db] 员工账号读自跟单系统：${p}（只读）`);
-  return new DatabaseSync(p, { readOnly: true });
+  const g = new DatabaseSync(p, { readOnly: true });
+  try {
+    const rows = g.prepare("SELECT id, name, phone, password_hash, role, deleted, created_at FROM users").all();
+    const rolesRow = g.prepare("SELECT value FROM settings WHERE key = 'roles'").get();
+    tx(() => {
+      for (const r of rows) {
+        db.prepare("INSERT OR IGNORE INTO users(id,name,phone,password_hash,role,deleted,created_at) VALUES(?,?,?,?,?,?,?)")
+          .run(r.id, r.name, r.phone, r.password_hash, r.role, r.deleted, r.created_at);
+      }
+      if (rolesRow) settings.set("roles", rolesRow.value);
+    });
+    console.log(`[migrate] 已从跟单系统导入 ${rows.length} 个员工账号，以后本系统自己管理员工，不再读跟单系统的库`);
+  } finally {
+    g.close();
+  }
 }
-const gendan = openGendan();
-gendan.exec("PRAGMA busy_timeout = 5000");
+migrateFromGendanIfNeeded();
 
-const gendanRoles = () => {
-  const row = gendan.prepare("SELECT value FROM settings WHERE key = 'roles'").get();
-  try { return row ? JSON.parse(row.value) : []; } catch (e) { return []; }
+const rolesOf = () => {
+  const v = settings.get("roles");
+  try { return v ? JSON.parse(v) : []; } catch (e) { return []; }
 };
 const users = {
-  byId: (id) => gendan.prepare("SELECT * FROM users WHERE id = ?").get(id),
-  byPhone: (phone) => gendan.prepare("SELECT * FROM users WHERE phone = ? AND deleted = 0").get(String(phone || "").trim()),
-  active: () => gendan.prepare("SELECT id, name, role FROM users WHERE deleted = 0 ORDER BY created_at").all(),
-  roles: gendanRoles
+  byId: (id) => db.prepare("SELECT * FROM users WHERE id = ?").get(id),
+  byPhone: (phone) => db.prepare("SELECT * FROM users WHERE phone = ? AND deleted = 0").get(String(phone || "").trim()),
+  active: () => db.prepare("SELECT id, name, role FROM users WHERE deleted = 0 ORDER BY created_at").all(),
+  // 员工管理列表：在职、离职的都要看得到（管理员/审批人在「我的 → 员工管理」里点开）
+  all: () => db.prepare("SELECT id, name, phone, role, deleted, created_at FROM users ORDER BY deleted ASC, created_at ASC").all(),
+  roles: rolesOf,
+  // 新增员工：管理员和审批人在「我的」里加人，密码哈希在调用前算好传进来
+  create: ({ name, phone, password_hash, role }) => {
+    const id = uid();
+    db.prepare("INSERT INTO users(id,name,phone,password_hash,role,deleted,created_at) VALUES(?,?,?,?,?,0,?)")
+      .run(id, name, phone, password_hash, role, Date.now());
+    return users.byId(id);
+  },
+  // 编辑员工：改资料、改岗位，密码留空就是不改；在职/离职不在这里改，走下面的 remove
+  update: (id, { name, phone, role, password_hash }) => {
+    if (password_hash) {
+      db.prepare("UPDATE users SET name=?, phone=?, role=?, password_hash=? WHERE id=?")
+        .run(name, phone, role, password_hash, id);
+    } else {
+      db.prepare("UPDATE users SET name=?, phone=?, role=? WHERE id=?")
+        .run(name, phone, role, id);
+    }
+    return users.byId(id);
+  },
+  // 删除员工：不是真删行，标记离职——报销记录上还是照样显示得出名字
+  remove: (id) => { db.prepare("UPDATE users SET deleted = 1 WHERE id = ?").run(id); return users.byId(id); },
+  // 改自己的密码：本系统自己管账号了，不用再去跟单系统改
+  setPassword: (id, password_hash) => db.prepare("UPDATE users SET password_hash = ? WHERE id = ?").run(password_hash, id)
 };
 
 /* ================= 定期清理 =================

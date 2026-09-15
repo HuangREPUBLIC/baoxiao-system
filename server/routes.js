@@ -13,6 +13,9 @@
  *     （包括别人的单和发票），但不能审批、不能确认已报销、不能导出——只读。
  *     还没任命审批人时管理员暂时兼任，任命之后管理员和主管就只剩「看」。任命入口在「我的 → 审批人」。
  *   审批/统计相关的接口对其他人一律 403，前端也根本不显示这些入口。
+ *   - 员工管理（本系统自己维护员工账号，不再共用跟单系统的库）：管理员和审批人都能看到全部员工（含离职的）、
+ *     新增（初始密码固定 123456）、改资料/岗位/重置密码、删除（标记离职），在「我的 → 员工管理」。
+ *   - 改密码：谁都能改自己的（要输对原密码），在「我的 → 修改密码」；密码忘了目前没有找回入口，只能让管理员/审批人知会一声。
  *
  * "看到的必须就是现在的"：审批和确认已报销时，前端带上页面上每张单的版本号（updated_at），
  * 单子在这期间被改过就拒绝，让人刷新后再看——钱的事不能出现看到 10 块、结果批了 1000 块。
@@ -70,7 +73,13 @@ function adminRequired(req, res, next) {
   if (!A.isAdmin(req.user)) return res.status(403).json({ error: "只有管理员可以操作" });
   next();
 }
+// 员工管理（查看名单 + 新增 + 编辑）：管理员和审批人都能做
+function staffManagerRequired(req, res, next) {
+  if (!A.isAdmin(req.user) && !A.isApprover(req.user)) return res.status(403).json({ error: "只有管理员和审批人可以管理员工" });
+  next();
+}
 const approverIds = () => users.active().filter(A.isApprover).map((x) => x.id);
+const PHONE_RE = /^1[3-9]\d{9}$/;
 
 function claimPublic(r, u) {
   return {
@@ -143,6 +152,20 @@ router.get("/me", A.authRequired, (req, res) => {
     approver: a ? { id: a.id, name: a.name } : null });
 });
 
+/* ---------------- 改自己的密码 ---------------- */
+// 本系统自己管账号了，不用再去跟单系统改；只能改自己的，不开放改别人的密码。
+router.put("/me/password", A.authRequired, async (req, res, next) => {
+  try {
+    const oldPassword = String((req.body || {}).oldPassword || "");
+    const newPassword = String((req.body || {}).newPassword || "");
+    const ok = await A.verifyPassword(oldPassword, req.user.password_hash);
+    if (!ok) throw bad("原密码不对");
+    if (newPassword.length < 6) throw bad("新密码至少 6 位");
+    users.setPassword(req.user.id, A.hashPassword(newPassword));
+    res.json({ ok: true });
+  } catch (e) { next(e); }
+});
+
 /* ---------------- 任命审批人（仅管理员） ---------------- */
 // 全公司只有一个审批人。userId 传空表示取消任命，回到「管理员暂时兼任」。
 router.get("/approver", A.authRequired, adminRequired, (req, res) => {
@@ -174,6 +197,57 @@ router.put("/approver", A.authRequired, adminRequired, (req, res) => {
       { title: "审批权限有变动", url: "/?v=home", tag: "bx-approver" });
   }
   res.json({ approver: u ? { id: u.id, name: u.name } : null });
+});
+
+/* ---------------- 员工管理（管理员 + 审批人） ----------------
+ * 本系统自己维护员工账号，不再共用跟单系统的库；手机号、岗位都在这里填/改，密码新增时默认 123456
+ * （员工自己登录后在「我的 → 修改密码」改）。岗位只能从已有的定义里选（当初从跟单系统搬过来的那份，
+ * 或者以后自己加的管理员账号）。删除是标记离职，不是真的删这行——报销记录上还是照样显示得出名字；
+ * 删掉之后这个人从列表里直接消失（登不了，也不会出现在审批人候选名单里）。 */
+const DEFAULT_PASSWORD = "123456";
+const staffPublic = (u) => ({ id: u.id, name: u.name, phone: u.phone, role: u.role, roleLabel: A.roleLabel(u) });
+
+router.get("/staff", A.authRequired, staffManagerRequired, (req, res) => {
+  res.json({ roles: users.roles(), list: users.all().filter((u) => !u.deleted).map(staffPublic) });
+});
+
+router.post("/staff", A.authRequired, staffManagerRequired, (req, res) => {
+  const b = req.body || {};
+  const name = String(b.name || "").trim().slice(0, 40);
+  const phone = String(b.phone || "").trim();
+  const role = String(b.role || "").trim();
+  if (!name) throw bad("请填写姓名");
+  if (!PHONE_RE.test(phone)) throw bad("手机号格式不对");
+  if (role !== "admin" && !users.roles().some((r) => r.k === role)) throw bad("请选择岗位");
+  if (users.byPhone(phone)) throw bad("这个手机号已经是员工了");
+  const u = users.create({ name, phone, password_hash: A.hashPassword(DEFAULT_PASSWORD), role });
+  res.json({ user: staffPublic(u) });
+});
+
+router.put("/staff/:id", A.authRequired, staffManagerRequired, (req, res) => {
+  const target = users.byId(req.params.id);
+  if (!target) throw bad("这个员工不存在");
+  const b = req.body || {};
+  const name = String(b.name || "").trim().slice(0, 40);
+  const phone = String(b.phone || "").trim();
+  const role = String(b.role || "").trim();
+  const password = String(b.password || "");
+  if (!name) throw bad("请填写姓名");
+  if (!PHONE_RE.test(phone)) throw bad("手机号格式不对");
+  if (role !== "admin" && !users.roles().some((r) => r.k === role)) throw bad("请选择岗位");
+  const dup = users.byPhone(phone);
+  if (dup && dup.id !== target.id) throw bad("这个手机号已经是别的员工了");
+  if (password && password.length < 6) throw bad("密码至少 6 位");
+  const u = users.update(target.id, { name, phone, role, password_hash: password ? A.hashPassword(password) : null });
+  res.json({ user: staffPublic(u) });
+});
+
+router.delete("/staff/:id", A.authRequired, staffManagerRequired, (req, res) => {
+  const target = users.byId(req.params.id);
+  if (!target) throw bad("这个员工不存在");
+  if (target.id === req.user.id) throw bad("不能删除自己");
+  const u = users.remove(target.id);
+  res.json({ user: staffPublic(u) });
 });
 
 /* ---------------- 提交 / 修改 / 删除 ---------------- */

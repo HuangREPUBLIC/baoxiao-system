@@ -1,7 +1,7 @@
 "use strict";
 const express = require("express");
 const path = require("path");
-const api = require("./routes");   // 加载时会打开数据库（报销库 + 跟单系统员工库），找不到就直接启动失败
+const api = require("./routes");   // 加载时会打开数据库（报销库 + 本系统自己的员工表），找不到就直接启动失败
 
 const app = express();
 app.disable("x-powered-by");

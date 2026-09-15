@@ -1,8 +1,8 @@
 "use strict";
 /**
- * 登录鉴权：账号是「跟单系统」的 users 表（同一批人、同一个手机号+密码），
+ * 登录鉴权：账号是本系统自己的 users 表（管理员/审批人在「我的 → 新增员工」里加人）。
  * 本服务自己签发/校验 JWT，密钥单独存 .jwt_secret_baoxiao，跟跟单/计件系统互不影响。
- * token 不过期，跟另外两个系统一致：只有主动退出或账号在跟单系统里被删才需要重新登录。
+ * token 不过期：只有主动退出或账号在本系统里被删才需要重新登录。
  */
 const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
@@ -27,10 +27,12 @@ const SECRET = loadSecret();
 const DUMMY_HASH = bcrypt.hashSync(crypto.randomBytes(12).toString("hex"), 10);
 // 用异步比较：bcrypt 一次几十毫秒，同步版在有人狂试密码时会卡住整个服务
 const verifyPassword = (pw, hash) => bcrypt.compare(String(pw), hash || DUMMY_HASH);
+// 新增员工时算密码哈希，用同步版就够了——只有管理员/审批人加人的时候才跑一次，不在登录热路径上
+const hashPassword = (pw) => bcrypt.hashSync(String(pw), 10);
 const signToken = (user) => jwt.sign({ id: user.id }, SECRET);
 const hmac = (s) => crypto.createHmac("sha256", SECRET).update(String(s)).digest("base64url");
 
-/* 岗位：沿用跟单系统的定义（admin 是管理员，其余岗位的名字在 settings.roles 里）。 */
+/* 岗位：admin 是管理员，其余岗位的名字/模板在 settings.roles 里（当初从跟单系统搬过来的那份定义）。 */
 const roleOf = (u) => users.roles().find((r) => r.k === (u && u.role));
 const isAdmin = (u) => !!u && u.role === "admin";
 const roleLabel = (u) => (isAdmin(u) ? "管理员" : ((roleOf(u) || {}).label || (u && u.role) || ""));
@@ -92,6 +94,6 @@ function verifyFileSig(claimId, fileId, exp, sig) {
 }
 
 module.exports = {
-  verifyPassword, signToken, hmac, userPublic, authRequired, roleLabel,
+  verifyPassword, hashPassword, signToken, hmac, userPublic, authRequired, roleLabel,
   isAdmin, isSupervisor, isApprover, canViewApprovals, approver, setApprover, signedFileUrl, verifyFileSig
 };

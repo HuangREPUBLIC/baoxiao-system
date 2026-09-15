@@ -1,7 +1,7 @@
 "use strict";
 /**
  * 测试入口：npm test
- * 用临时数据目录 + 随机端口启动服务端（NODE_ENV=test 会造一个假的跟单系统员工库），
+ * 用临时数据目录 + 随机端口启动服务端（NODE_ENV=test 会在本系统自己的库里直接种几个测试账号），
  * 把「提交 → 管理员审批 → 统计 → 确认已报销 → 选择删除记录」整条流程和权限边界都走一遍，最后自动清理。
  * 不碰真实的 data/ 目录，也不碰跟单系统的库。
  * 假账号：吴管理(admin) 张三(业务员) 李四(业务主管，岗位模板 template=supervisor) 王五(下厂员) 已离职(deleted)
@@ -106,6 +106,70 @@ test("/me：还没任命审批人时管理员兼任；主管默认能看审批/�
   assert.equal((await apiCall("GET", "/approver", { token: T.zhang })).status, 403, "任命只有管理员能碰");
   assert.equal((await apiCall("GET", "/approver", { token: T.li })).status, 403, "主管也不能任命审批人");
   assert.equal((await apiCall("PUT", "/approver", { token: T.li, json: { userId: "u_li" } })).status, 403);
+});
+
+test("新增员工：只有管理员和审批人能加，要校验手机号/岗位，初始密码固定 123456", async () => {
+  assert.equal((await apiCall("GET", "/staff", { token: T.zhang })).status, 403, "业务员不能看");
+  assert.equal((await apiCall("POST", "/staff", { token: T.zhang, json: { name: "赵六", phone: "13900000001", role: "sales" } })).status, 403);
+
+  const d = (await apiCall("GET", "/staff", { token: T.admin })).data;
+  assert.ok(d.roles.some((r) => r.k === "sales"), "岗位列表带着从跟单系统搬过来的定义");
+  assert.ok(d.list.some((u) => u.id === "u_zhang"), "在职员工看得到");
+  assert.ok(!d.list.some((u) => u.id === "u_gone"), "离职的直接不显示了");
+
+  const badBody = (over) => ({ name: "赵六", phone: "13900000001", role: "sales", ...over });
+  assert.equal((await apiCall("POST", "/staff", { token: T.admin, json: badBody({ phone: "138" }) })).status, 400, "手机号格式");
+  assert.equal((await apiCall("POST", "/staff", { token: T.admin, json: badBody({ role: "boss" }) })).status, 400, "岗位不存在");
+  assert.equal((await apiCall("POST", "/staff", { token: T.admin, json: badBody({ phone: "13800000001" }) })).status, 400, "手机号已经是张三的了");
+
+  const created = await apiCall("POST", "/staff", { token: T.admin, json: badBody({}) });
+  assert.equal(created.status, 200);
+  assert.equal(created.data.user.roleLabel, "业务员");
+  T.zhaoliuId = created.data.user.id;
+  const login = await apiCall("POST", "/login", { json: { phone: "13900000001", password: "123456" } });
+  assert.equal(login.status, 200, "初始密码固定 123456，立刻能登录");
+  assert.equal(login.data.user.name, "赵六");
+
+  // 审批人（不一定是管理员）也能加人
+  assert.equal((await apiCall("PUT", "/approver", { token: T.admin, json: { userId: "u_wang" } })).status, 200);
+  const asApprover = await apiCall("POST", "/staff", { token: T.wang, json: { name: "孙七", phone: "13900000002", role: "admin" } });
+  assert.equal(asApprover.status, 200);
+  assert.equal(asApprover.data.user.roleLabel, "管理员");
+  assert.equal((await apiCall("PUT", "/approver", { token: T.admin, json: {} })).status, 200, "恢复到没任命的状态");
+});
+
+test("编辑员工：管理员/审批人能改资料、改岗位、重置密码；删除是标记离职，不能删自己", async () => {
+  const zl = T.zhaoliuId;    // 上一个测试新增的「赵六」，随便改不影响别的测试
+  assert.equal((await apiCall("PUT", `/staff/${zl}`, { token: T.li, json: { name: "赵六", phone: "13900000001", role: "sales" } })).status, 403, "主管不能编辑");
+  assert.equal((await apiCall("PUT", "/staff/does-not-exist", { token: T.admin, json: { name: "x", phone: "13900000009", role: "sales" } })).status, 400, "员工不存在");
+  assert.equal((await apiCall("PUT", `/staff/${zl}`, { token: T.admin, json: { name: "赵六", phone: "13800000001", role: "sales" } })).status, 400, "手机号跟张三撞了");
+
+  // 改名字、改成主管岗位、重置密码
+  const r1 = await apiCall("PUT", `/staff/${zl}`, { token: T.admin, json: { name: "赵六六", phone: "13900000001", role: "r_boss", password: "reset123" } });
+  assert.equal(r1.status, 200);
+  assert.equal(r1.data.user.name, "赵六六");
+  assert.equal(r1.data.user.roleLabel, "业务主管");
+  assert.equal((await apiCall("POST", "/login", { json: { phone: "13900000001", password: "123456" } })).status, 400, "老密码不能用了");
+  const zlToken = (await apiCall("POST", "/login", { json: { phone: "13900000001", password: "reset123" } })).data.token;
+  assert.equal((await apiCall("GET", "/me", { token: zlToken })).data.user.name, "赵六六", "改完立刻生效，不用重新登录");
+
+  // 删除：主管不能删，不能删自己，删完立刻登不进去、管理列表里直接不显示了
+  assert.equal((await apiCall("DELETE", `/staff/${zl}`, { token: T.li })).status, 403, "主管不能删");
+  assert.equal((await apiCall("DELETE", "/staff/u_admin", { token: T.admin })).status, 400, "不能删自己");
+  const del = await apiCall("DELETE", `/staff/${zl}`, { token: T.admin });
+  assert.equal(del.status, 200);
+  assert.equal((await apiCall("POST", "/login", { json: { phone: "13900000001", password: "reset123" } })).status, 400, "删除后登不进去了");
+  const after = (await apiCall("GET", "/staff", { token: T.admin })).data;
+  assert.ok(!after.list.some((u) => u.id === zl), "删除后管理列表里直接不显示了");
+});
+
+test("修改密码：只能改自己的，原密码要对，改完新密码能登录、老密码不能用了", async () => {
+  assert.equal((await apiCall("PUT", "/me/password", { json: { oldPassword: "123456", newPassword: "abcdef" } })).status, 401, "没登录不能改");
+  assert.equal((await apiCall("PUT", "/me/password", { token: T.wang, json: { oldPassword: "wrong", newPassword: "abcdef" } })).status, 400, "原密码不对");
+  assert.equal((await apiCall("PUT", "/me/password", { token: T.wang, json: { oldPassword: "123456", newPassword: "123" } })).status, 400, "新密码太短");
+  assert.equal((await apiCall("PUT", "/me/password", { token: T.wang, json: { oldPassword: "123456", newPassword: "newpass1" } })).status, 200);
+  assert.equal((await apiCall("POST", "/login", { json: { phone: "13800000003", password: "123456" } })).status, 400, "老密码不能用了");
+  assert.equal((await apiCall("POST", "/login", { json: { phone: "13800000003", password: "newpass1" } })).status, 200, "新密码能登录");
 });
 
 test("提交报销：不用选审批人，金额按分存、只收图片和 PDF、中文文件名不乱码、通知管理员", async () => {

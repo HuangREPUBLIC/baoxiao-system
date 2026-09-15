@@ -6,11 +6,11 @@
  *   node scripts/demo-data.js clear                只清除演示数据（id 以 demo_ 开头的）
  *   node scripts/demo-data.js clear --all          清空全部报销数据（上线前把试用时自己点出来的也一起清掉）
  *
- * 需要跟服务同一份 .env（DATA_DIR / GENDAN_DB），在仓库目录里执行：
+ * 需要跟服务同一份 .env（DATA_DIR），在仓库目录里执行：
  *   set -a; . ./.env; set +a; node scripts/demo-data.js seed /tmp/bx-demo-receipts
  *
  * 直接写库、不走 API：不会给任何人发系统推送，也不需要知道谁的密码。
- * 报销人/审批人从跟单系统的在职员工里自动挑：当前审批人（还没任命时就是管理员）审批，其他人当报销人；
+ * 报销人/审批人从本系统的在职员工里自动挑：当前审批人（还没任命时就是管理员）审批，其他人当报销人；
  * 审批人自己也有几笔，所以谁登录「我的报销」都有内容。所有事由都带【测试】前缀。
  */
 const fs = require("fs");
@@ -58,7 +58,7 @@ const OWN = [   // 每个管理员/主管自己的几笔
 
 function seed(imgDir) {
   const act = users.active();
-  if (!act.length) throw new Error("跟单系统里没有在职员工");
+  if (!act.length) throw new Error("本系统里没有在职员工，先用「新增员工」加几个账号");
   const managers = act.filter(A.isApprover);
   const approvers = managers.length ? managers : [act[0]];
   const staff = act.filter((u) => !A.isApprover(u));

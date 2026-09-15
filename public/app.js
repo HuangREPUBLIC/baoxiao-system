@@ -5,7 +5,7 @@
  * 写法跟「跟单系统」「计件跟踪」保持一致：无构建步骤的原生 JS，全局 state 存数据，
  * go(view,id) 切页，A.* 是所有 onclick 的命名空间，v 开头的函数返回一段 HTML 字符串。
  * 权限以服务端为准，这里只负责隐藏没权限的入口。
- * 登录：手机号 + 密码，账号就是跟单系统的账号；token 存 localStorage，不过期。
+ * 登录：手机号 + 密码，账号是本系统自己的（管理员/审批人在「我的 → 新增员工」里加）；token 存 localStorage，不过期。
  * 为了照顾老手机内核，不用可选链 ?. 和 ?? 这类新语法。
  */
 
@@ -42,7 +42,7 @@ let state = {
   claim: null,
   form: null, approvers: null, lastApproverId: "", approversAt: 0,
   notifs: null, pushOn: false,
-  lastExport: null
+  lastExport: null, staffList: null
 };
 const TOP_VIEWS = ["home", "approve", "stats", "mine"];
 // 当前审批人的名字（管理员还没任命时由管理员自己审批）
@@ -132,6 +132,7 @@ const ICONS = {
   approve: `<circle cx="12" cy="12" r="8.5"/><path d="M8.2 12.3l2.6 2.6 5-5.3"/>`,
   stats: `<path d="M5 20V13M10.5 20V8M16 20V11M20.5 20V5"/><path d="M3.5 20.5h18" stroke-width="1.4"/>`,
   mine: `<circle cx="12" cy="8" r="3.6"/><path d="M4.8 20a7.2 7.2 0 0 1 14.4 0"/>`,
+  staff: `<circle cx="9.5" cy="8" r="3.2"/><path d="M3.8 19.5a5.7 5.7 0 0 1 11.4 0"/><path d="M18 8.5v5M15.5 11h5"/>`,
   bell: `<path d="M6 9.5a6 6 0 0 1 12 0c0 4 1.4 5.6 1.4 5.6H4.6S6 13.5 6 9.5Z"/><path d="M10 19a2 2 0 0 0 4 0"/>`,
   plus: `<path d="M12 5v14M5 12h14"/>`,
   check: `<path d="M5 12.5l4.2 4.2L19 7"/>`,
@@ -375,13 +376,15 @@ async function loadView(v) {
     state.notifs = (await api("GET", "/notifications")).list;
   } else if (v === "mine") {
     await refreshPushState();
+  } else if (v === "staffList") {
+    state.staffList = await api("GET", "/staff");
   }
 }
 
 /* ================= 布局 ================= */
 function title() {
   if (route.v === "form") return state.form && state.form.id ? "修改报销" : "记一笔";
-  return { home: "我的报销", approve: "审批", stats: "月底统计", mine: "我的", claim: "报销详情", notifs: "通知" }[route.v] || APP_NAME;
+  return { home: "我的报销", approve: "审批", stats: "月底统计", mine: "我的", claim: "报销详情", notifs: "通知", staffList: "员工管理" }[route.v] || APP_NAME;
 }
 function render() {
   const app = $("app");
@@ -391,12 +394,15 @@ function render() {
   if (route.v === "form" && $("f-amount")) A.syncForm();     // 重绘前先把表单里正在填的内容收回 state
   const sub = TOP_VIEWS.indexOf(route.v) < 0;
   document.body.classList.toggle("hide-tabbar", sub);
-  const views = { home: vHome, approve: vApprove, stats: vStats, mine: vMine, form: vForm, claim: vClaim, notifs: vNotifs };
+  const views = { home: vHome, approve: vApprove, stats: vStats, mine: vMine, form: vForm, claim: vClaim, notifs: vNotifs, staffList: vStaffList };
+  const rightSlot = route.v === "staffList"
+    ? `<button class="icon-btn" onclick="A.addStaff()" aria-label="新增员工">${icon("plus")}</button>`
+    : (route.v === "notifs" ? "" : bellHtml());
   app.innerHTML = `${sidebarHtml()}
     <header class="navbar"><div class="navbar-in">
       <div class="nav-slot">${sub ? `<button class="nav-btn" onclick="goBack()" aria-label="返回">${icon("back")}<span>返回</span></button>` : ""}</div>
       <h1 class="nav-title">${esc(title())}</h1>
-      <div class="nav-slot right">${route.v === "notifs" ? "" : bellHtml()}</div>
+      <div class="nav-slot right">${rightSlot}</div>
     </div></header>
     <main class="page page-${route.v}">${(views[route.v] || vHome)()}</main>
     ${sub ? "" : tabbarHtml()}`;
@@ -826,15 +832,33 @@ function vMine() {
       ${push}
       ${isStandalone() ? "" : row("install", "#34C759", isMobileDevice() ? "安装到手机" : "安装到电脑", "像 App 一样从桌面打开", `<span class="chev">${icon("chev")}</span>`, "A.install()")}
     </div></section>
-    ${m.isAdmin ? `<section class="group"><div class="group-title">管理</div><div class="card">
-      ${row("approve", "#167A4C", "审批人",
+    ${(m.isAdmin || m.isApprover) ? `<section class="group"><div class="group-title">管理</div><div class="card">
+      ${m.isAdmin ? row("approve", "#167A4C", "审批人",
         state.approver ? "负责审批所有人的报销、确认已报销" : "还没任命，暂时由你自己审批",
         `<span class="row-value">${esc(state.approver ? state.approver.name : "未任命")}</span><span class="chev">${icon("chev")}</span>`,
-        "A.pickApprover()")}
+        "A.pickApprover()") : ""}
+      ${row("staff", "#0A84FF", "员工管理", "",
+        `<span class="chev">${icon("chev")}</span>`, "go('staffList')")}
     </div></section>` : ""}
-    <section class="group"><div class="group-title">账号</div><div class="card"><div class="row-item"><div class="row-main">
-      <div class="row-sub">账号跟「跟单系统」通用。改密码、新增或删除员工，请到跟单系统里操作。</div></div></div></div></section>
+    <section class="group"><div class="group-title">账号</div><div class="card">
+      ${row("gear", "#8E8E93", "修改密码", "", `<span class="chev">${icon("chev")}</span>`, "A.changePassword()")}
+    </div></section>
     <section class="group"><div class="card"><button class="row-item tap danger-row" onclick="A.logout()"><div class="row-main"><div class="row-label">退出登录</div></div></button></div></section>`;
+}
+/* ================= 员工管理（管理员 + 审批人） ================= */
+function vStaffList() {
+  const d = state.staffList;
+  if (!d) return loadingHtml();
+  if (!d.list.length) return emptyHtml("staff", "还没有员工", "点右上角「+」加第一个");
+  return `<div class="card">${d.list.map((u) => `<div class="row-item">
+    <button class="tap" onclick="A.editStaff('${u.id}')" aria-label="编辑 ${esc(u.name)}"
+      style="display:flex;align-items:center;gap:12px;flex:1;min-width:0;cursor:pointer;background:none;border:0;padding:0;margin:0;text-align:left;font:inherit;color:inherit">
+      <span class="row-ic" style="background:#0A84FF">${icon("staff")}</span>
+      <div class="row-main"><div class="row-label">${esc(u.name)}</div>
+        <div class="row-sub">${esc(u.roleLabel || "")} · ${esc(u.phone)}</div></div>
+    </button>
+    <button class="icon-btn" onclick="A.removeStaff('${u.id}')" aria-label="删除 ${esc(u.name)}">${icon("trash")}</button>
+  </div>`).join("")}</div>`;
 }
 
 /* ================= 系统推送 ================= */
@@ -1063,6 +1087,82 @@ const A = {
         toast(r.approver ? `已任命 ${r.approver.name} 为审批人` : "已取消任命，暂时由你审批");
         await refreshCounts();
         render();
+      }
+    });
+  },
+  /* ---- 改自己的密码 ---- */
+  changePassword() {
+    modal({
+      title: "修改密码", okText: "保存",
+      html: `<div class="card">
+          <label class="field"><span>原密码</span><input class="in" id="pw-old" type="password" autocomplete="current-password"></label>
+          <label class="field"><span>新密码</span><input class="in" id="pw-new" type="password" autocomplete="new-password" placeholder="至少 6 位"></label>
+        </div>`,
+      onOk: async () => {
+        const val = (id) => { const el = $(id); return el ? el.value : ""; };
+        await api("PUT", "/me/password", { oldPassword: val("pw-old"), newPassword: val("pw-new") });
+        toast("密码已修改");
+      }
+    });
+  },
+  /* ---- 新增员工（管理员 + 审批人） ---- */
+  async addStaff() {
+    let d;
+    try { d = await api("GET", "/staff"); }
+    catch (e) { toast(errMsg(e, "打不开")); return; }
+    const roleOpt = (k, label) => `<option value="${esc(k)}">${esc(label)}</option>`;
+    const roleOpts = [roleOpt("admin", "管理员")].concat(d.roles.map(r => roleOpt(r.k, r.label))).join("");
+    modal({
+      title: "新增员工", okText: "保存",
+      html: `<div class="m-body">填手机号、岗位，保存后立刻能登录，初始密码是 123456（员工自己登录后可以在「我的」里改）。</div>
+        <div class="card">
+          <label class="field"><span>姓名</span><input class="in" id="st-name" maxlength="40" autocomplete="off"></label>
+          <label class="field"><span>手机号</span><input class="in" id="st-phone" type="tel" inputmode="numeric" maxlength="11" autocomplete="off"></label>
+          <label class="field"><span>岗位</span><select class="in" id="st-role">${roleOpts}</select></label>
+        </div>`,
+      onOk: async () => {
+        const val = (id) => { const el = $(id); return el ? el.value.trim() : ""; };
+        const body = { name: val("st-name"), phone: val("st-phone"), role: val("st-role") };
+        const r = await api("POST", "/staff", body);
+        toast(`已添加 ${r.user.name}（${r.user.roleLabel}），初始密码 123456`);
+        if (route.v === "staffList") { state.staffList = await api("GET", "/staff"); render(); }
+      }
+    });
+  },
+  /* ---- 编辑员工（管理员 + 审批人） ---- */
+  editStaff(id) {
+    const d = state.staffList;
+    const u = d && d.list.find((x) => x.id === id);
+    if (!u) { toast("没找到这个员工"); return; }
+    const roleOpt = (k, label) => `<option value="${esc(k)}"${k === u.role ? " selected" : ""}>${esc(label)}</option>`;
+    const roleOpts = [roleOpt("admin", "管理员")].concat(d.roles.map(r => roleOpt(r.k, r.label))).join("");
+    modal({
+      title: "编辑员工", okText: "保存",
+      html: `<div class="card">
+          <label class="field"><span>姓名</span><input class="in" id="st-name" maxlength="40" value="${esc(u.name)}"></label>
+          <label class="field"><span>手机号</span><input class="in" id="st-phone" type="tel" inputmode="numeric" maxlength="11" value="${esc(u.phone)}"></label>
+          <label class="field"><span>新密码</span><input class="in" id="st-pw" type="password" maxlength="64" autocomplete="new-password" placeholder="不改就留空"></label>
+          <label class="field"><span>岗位</span><select class="in" id="st-role">${roleOpts}</select></label>
+        </div>`,
+      onOk: async () => {
+        const val = (k) => { const el = $(k); return el ? el.value.trim() : ""; };
+        const body = { name: val("st-name"), phone: val("st-phone"), role: val("st-role") };
+        const pw = val("st-pw"); if (pw) body.password = pw;
+        const r = await api("PUT", "/staff/" + id, body);
+        toast(`已保存 ${r.user.name}`);
+        state.staffList = await api("GET", "/staff"); render();
+      }
+    });
+  },
+  removeStaff(id) {
+    const d = state.staffList;
+    const u = d && d.list.find((x) => x.id === id);
+    modal({
+      title: `删除员工${u ? " " + u.name : ""}？`, body: "删除后这个账号不能再登录；他提交过的报销记录还留着。", danger: true, okText: "删除",
+      onOk: async () => {
+        await api("DELETE", "/staff/" + id);
+        toast("已删除");
+        state.staffList = await api("GET", "/staff"); render();
       }
     });
   },
