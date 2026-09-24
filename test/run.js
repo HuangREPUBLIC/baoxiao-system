@@ -592,6 +592,39 @@ test("删除结清记录：只有审批人能删；还保留着的记录和发�
   assert.equal((await apiCall("DELETE", "/settlements/" + empty.id, { token: T.admin })).status, 404);
 });
 
+test("写库失败：照片挪回临时目录、不留空目录，原样重新提交就能成功", async () => {
+  const { DatabaseSync } = require("node:sqlite");
+  const d = new DatabaseSync(path.join(DATA_DIR, "baoxiao.db"));
+  d.exec("CREATE TRIGGER boom BEFORE INSERT ON claims WHEN NEW.reason = 'boom' BEGIN SELECT RAISE(ABORT, 'disk full'); END");
+  try {
+    const body = await claimBody(T.wang, { category: "其他", amount: "5", spentOn: "2026-09-05", reason: "boom" },
+      [{ data: PNG, type: "image/png", name: "x.png" }]);
+    const before = fs.readdirSync(path.join(DATA_DIR, "bx_files")).length;
+    assert.equal((await apiCall("POST", "/claims", { token: T.wang, json: body })).status, 500);
+    assert.ok(fs.existsSync(path.join(DATA_DIR, "bx_tmp", body.files[0])), "照片挪回了临时目录");
+    assert.equal(fs.readdirSync(path.join(DATA_DIR, "bx_files")).length, before, "没留下空的报销单目录");
+    d.exec("DROP TRIGGER boom");
+    const again = await apiCall("POST", "/claims", { token: T.wang, json: body });
+    assert.equal(again.status, 200, JSON.stringify(again.data));
+    assert.equal(again.data.claim.files.length, 1);
+    await apiCall("DELETE", "/claims/" + again.data.claim.id, { token: T.wang });
+  } finally {
+    d.exec("DROP TRIGGER IF EXISTS boom");
+    d.close();
+  }
+});
+
+test("临时照片：每人最多攒 120 张没提交的，多了就拒绝，不影响别人", async () => {
+  let last;
+  for (let i = 0; i < 125; i++) {
+    last = await uploadFile(T.li, { data: PNG, type: "image/png", name: `p${i}.png` });
+    if (last.status !== 200) break;
+  }
+  assert.equal(last.status, 429);
+  assert.match(last.data.error, /太多还没提交/);
+  assert.equal((await uploadFile(T.wang, { data: PNG, type: "image/png", name: "w.png" })).status, 200, "别人照常能传");
+});
+
 test("前端静态资源：首页、manifest 不缓存、单页兜底", async () => {
   const home = await call("GET", "/");
   assert.equal(home.status, 200);

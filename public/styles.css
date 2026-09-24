@@ -330,6 +330,7 @@ select.in{appearance:none;-webkit-appearance:none;
   display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;cursor:pointer;
   color:var(--ink-2);font-size:var(--fs-cap);flex:none;transition:transform 140ms var(--ease-out), border-color 140ms ease}
 .ph-add:active{transform:scale(0.95)}
+.photos-grid.locked{pointer-events:none;opacity:.6}
 .ph-add:focus-within{outline:2.5px solid var(--green-2);outline-offset:2px}
 .ph-ic{width:24px;height:24px;color:var(--green-2);display:flex}
 .ph-ic svg{width:24px;height:24px}

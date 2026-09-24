@@ -279,7 +279,13 @@ function sniffOk(filePath, mime) {
   }
 }
 
-router.post("/upload", A.authRequired, upload.single("file"), (req, res) => {
+// 每人最多攒这么多张没提交的照片（够填满两张单），防止有人一直传把盘塞满
+const MAX_STAGED = 120;
+function stagedRoom(req, res, next) {
+  const n = db.prepare("SELECT COUNT(*) c FROM uploads WHERE user_id=?").get(req.user.id).c;
+  next(n >= MAX_STAGED ? bad("传了太多还没提交的照片，请先提交或刷新页面后再传", 429) : undefined);
+}
+router.post("/upload", A.authRequired, stagedRoom, upload.single("file"), (req, res) => {
   const f = req.file;
   if (!f) throw bad("只支持 JPG / PNG / WebP / GIF 格式的图片");
   const name = fixName(f.originalname) || f.filename;
@@ -309,15 +315,24 @@ function pickFiles(me, ids, old) {
   });
   return { files, staged };
 }
-// 把认领的文件从临时目录挪进报销单目录（同一块盘，rename 是原子的），写库时再删 uploads 记录
-function moveStaged(claimId, staged) {
-  if (!staged.length) return;
-  fs.mkdirSync(claimDir(claimId), { recursive: true });
-  for (const id of staged) fs.renameSync(path.join(TMP_DIR, id), path.join(claimDir(claimId), id));
+// 把认领的文件从临时目录挪进报销单目录（同一块盘，rename 是原子的），再在一个事务里写单子、删 uploads 记录。
+// 挪文件或写库任何一步失败，就把文件挪回临时目录（新单子的空目录也删掉），用户原样重新提交就行
+function saveWithStaged(claimId, staged, isNew, write) {
+  try {
+    if (staged.length) {
+      fs.mkdirSync(claimDir(claimId), { recursive: true });
+      for (const id of staged) fs.renameSync(path.join(TMP_DIR, id), path.join(claimDir(claimId), id));
+    }
+    tx(() => {
+      write();
+      if (staged.length) db.prepare(`DELETE FROM uploads WHERE id IN (${inList(staged)})`).run(...staged);
+    });
+  } catch (e) {
+    for (const id of staged) try { fs.renameSync(path.join(claimDir(claimId), id), path.join(TMP_DIR, id)); } catch (err) { }
+    if (isNew) fs.rmSync(claimDir(claimId), { recursive: true, force: true });
+    throw e;
+  }
 }
-const dropStaged = (staged) => {
-  if (staged.length) db.prepare(`DELETE FROM uploads WHERE id IN (${inList(staged)})`).run(...staged);
-};
 // 严格的日期：真实存在的日子（没有 2 月 30 日），2000 年以后，不能是未来（留两天时区余量）
 function validYmd(s) {
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(s || ""));
@@ -357,13 +372,11 @@ router.post("/claims", A.authRequired, (req, res) => {
   const id = uid();
   const self = A.isApprover(me);
   const now = Date.now();
-  moveStaged(id, staged);
-  tx(() => {
+  saveWithStaged(id, staged, true, () => {
     db.prepare(`INSERT INTO claims(id,user_id,user_name,approver_id,approver_name,category,amount_cents,spent_on,reason,files,status,created_at,decided_at,updated_at)
       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
       .run(id, me.id, me.name, self ? me.id : "", self ? me.name : "", f.category, f.cents, f.spentOn, f.reason,
         JSON.stringify(files), self ? "approved" : "pending", now, self ? now : null, now);
-    dropStaged(staged);
   });
   if (!self) notifySubmitted(me, f, id);
   res.json({ claim: claimPublic(getClaim(id), me) });
@@ -380,13 +393,11 @@ router.put("/claims/:id", A.authRequired, (req, res) => {
   const { files, staged } = pickFiles(me, (req.body || {}).files, old);
   const self = A.isApprover(me);
   const v = nextVersion(r);
-  moveStaged(r.id, staged);
-  tx(() => {
+  saveWithStaged(r.id, staged, false, () => {
     db.prepare(`UPDATE claims SET approver_id=?, approver_name=?, category=?, amount_cents=?, spent_on=?, reason=?, files=?,
         status=?, reject_reason=NULL, decided_at=?, updated_at=? WHERE id=?`)
       .run(self ? me.id : "", self ? me.name : "", f.category, f.cents, f.spentOn, f.reason, JSON.stringify(files),
         self ? "approved" : "pending", self ? v : null, v, r.id);
-    dropStaged(staged);
   });
   // 数据库更新成功之后才删掉被移除的旧文件
   const keep = new Set(files.map((x) => x.id));

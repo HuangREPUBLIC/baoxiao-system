@@ -448,6 +448,7 @@ function lbRenderSlides() {
 }
 // 翻页后挪 DOM 而不是重画，相邻图已加载不会闪
 function lbShift(dir) {
+  if (!lightbox || !LB.el) return;   // 翻页动画还没走完查看器就被关了
   const track = LB.el.querySelector(".lb-track");
   lightbox.i += dir;
   const gone = track.querySelector(`.lb-slide[data-k="${-dir}"]`); if (gone) gone.remove();
@@ -459,7 +460,7 @@ function lbShift(dir) {
   lbChrome(); lbPaint();
 }
 function lbGo(dir) {
-  if (!lightbox) return;
+  if (!lightbox || !LB.el) return;
   const j = lightbox.i + dir;
   if (j < 0 || j >= lightbox.photos.length) {  // 到头了弹一下
     LB.v.trackX = -dir * 900; lbAnimate({ trackX: 0 }, { response: 0.3 });
@@ -601,7 +602,10 @@ function lbKey(e) {
 // 从缩略图位置放大出来
 function lbOpenFrom(rect) {
   const img = lbCurImg();
+  let ran = false;
   const run = () => {
+    if (ran || !lightbox) return;
+    ran = true;
     if (!LB.el || !rect || !img || !img.offsetWidth || reducedMotion()) { LB.fade = 1; lbPaint(); return; }
     const { w, h } = lbSize();
     LB.s = Math.max(0.05, Math.min(rect.width / img.offsetWidth, rect.height / img.offsetHeight));
@@ -616,6 +620,8 @@ function lbOpenFrom(rect) {
 }
 function openLightbox(photos, i, fromRect) {
   if (!photos || !photos.length) return;
+  lbCaf(LB.raf); LB.raf = 0;
+  if (LB.el && LB.el.id !== "lightbox") { LB.el.remove(); LB.el = null; }
   lightbox = { photos, i: clampN(i || 0, 0, photos.length - 1) };
   let el = document.getElementById("lightbox");
   if (!el) {
@@ -643,6 +649,7 @@ function openLightbox(photos, i, fromRect) {
 }
 // 关闭：立刻摘掉 id，画面再淡出或顺着下拉方向滑走
 function closeLightboxNow(dir, vy, fromPop) {
+  lbCaf(LB.raf); LB.raf = 0;   // 停掉翻页/缩放动画，免得它的收尾回调在关掉后还去动查看器
   const el = LB.el || document.getElementById("lightbox");
   lightbox = null;
   document.removeEventListener("keydown", lbKey);
@@ -1351,7 +1358,7 @@ const A = {
     A.queuePhotos(files);
   },
   queuePhotos(files) {
-    const f = state.form; if (!f || !files.length) return;
+    const f = state.form; if (!f || f.submitting || !files.length) return;   // 提交中改了也存不进去，干脆不让动
     const ok = files.filter(looksLikeImage);
     const room = Math.max(0, MAX_FILES - f.files.length - photoPending.length);
     if (ok.length < files.length) toast("只支持图片，其他文件已跳过");
@@ -1363,11 +1370,13 @@ const A = {
     repaintPicker();
   },
   retryPhoto(id) {
+    if (state.form && state.form.submitting) return;
     const it = photoPending.find(x => x.id === id);
     if (!it || it.status !== "err") return;
     it.status = "wait"; it.err = ""; processPhoto(it);
   },
   cancelPhoto(id) {
+    if (state.form && state.form.submitting) return;
     const k = photoPending.findIndex(x => x.id === id);
     if (k < 0) return;
     const it = photoPending[k]; it.removed = true;
@@ -1377,7 +1386,7 @@ const A = {
     flushPending();  // 前面卡住的删掉后，后面传完的可以落位
   },
   removeDraftPhoto(i) {
-    const f = state.form; if (!f) return;
+    const f = state.form; if (!f || f.submitting) return;
     const x = f.files.splice(i, 1)[0];
     if (x && x.local) URL.revokeObjectURL(x.url);
     repaintPicker();
@@ -1392,7 +1401,9 @@ const A = {
     if (!f.spentOn) return toast("请选择日期");
     const busy = photosBusyMsg(); if (busy) return toast(busy);
     const btn = $("f-submit");
+    const grid = $("f-photos");
     f.submitting = true;
+    if (grid) grid.classList.add("locked");
     if (btn) { btn.disabled = true; btn.textContent = "提交中…"; }
     try {
       const body = { category: f.category, amount: f.amount, spentOn: f.spentOn, reason: f.reason || "", files: f.files.map(x => x.id) };
@@ -1402,6 +1413,7 @@ const A = {
       goBack();
     } catch (e) {
       f.submitting = false;
+      if (grid) grid.classList.remove("locked");
       if (btn) { btn.disabled = false; btn.textContent = submitLabel(); }
       toast(errMsg(e, "提交失败"));
     }
