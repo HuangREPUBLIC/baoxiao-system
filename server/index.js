@@ -19,11 +19,9 @@ app.use(express.static(PUBLIC));
 app.get(/^\/(?!api).*/, (req, res) => res.sendFile(path.join(PUBLIC, "index.html")));
 
 app.use((err, req, res, next) => {
-  // multer 的上传限制错误（文件太大/太多）是用户能看懂并自己改正的，按 400 返回
+  // multer 的上传限制错误（文件太大）是用户能看懂并自己改正的，按 400 返回
   if (err && err.name === "MulterError") {
-    const msg = err.code === "LIMIT_FILE_SIZE" ? "单个文件不能超过 25MB"
-      : err.code === "LIMIT_FILE_COUNT" ? "一次最多上传 60 个文件" : "上传失败：" + err.message;
-    return res.status(400).json({ error: msg });
+    return res.status(400).json({ error: err.code === "LIMIT_FILE_SIZE" ? "单张图片不能超过 8MB" : "上传失败：" + err.message });
   }
   if (err && err.type === "entity.parse.failed") return res.status(400).json({ error: "请求格式不对" });
   if (!err.status || err.status >= 500) console.error(err);

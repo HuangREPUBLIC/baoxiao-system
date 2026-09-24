@@ -94,6 +94,6 @@ function verifyFileSig(claimId, fileId, exp, sig) {
 }
 
 module.exports = {
-  verifyPassword, hashPassword, signToken, hmac, userPublic, authRequired, roleLabel,
-  isAdmin, isSupervisor, isApprover, canViewApprovals, approver, setApprover, signedFileUrl, verifyFileSig
+  verifyPassword, hashPassword, signToken, userPublic, authRequired, roleLabel,
+  isAdmin, isApprover, canViewApprovals, approver, setApprover, signedFileUrl, verifyFileSig
 };

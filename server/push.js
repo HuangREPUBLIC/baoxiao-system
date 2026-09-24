@@ -76,17 +76,15 @@ async function sendOne(row, payload) {
 }
 
 /**
- * 给若干用户的所有设备推送。payload: { title, body, url, tag }
+ * 给若干用户（已去重，由 routes 的 notify 负责）的所有设备推送。payload: { title, body, url, tag }
  * 调用方不用 await：失败已在内部咽掉。测试环境不真的发（没有真实的推送服务）。
  */
-async function sendToUsers(userIds, payload) {
-  if (process.env.NODE_ENV === "test") return;
+async function sendToUsers(ids, payload) {
+  if (process.env.NODE_ENV === "test" || !ids.length) return;
   try {
-    const ids = [...new Set((userIds || []).filter(Boolean))];
-    if (!ids.length) return;
     const rows = ids.flatMap((id) => db.prepare("SELECT * FROM push_subscriptions WHERE user_id = ?").all(id));
     await Promise.all(rows.map((r) => sendOne(r, payload)));
   } catch (e) { console.error("[push] 发送失败", e); }
 }
 
-module.exports = { publicKey, saveSubscription, removeSubscription, sendToUsers, validEndpoint };
+module.exports = { publicKey, saveSubscription, removeSubscription, sendToUsers };

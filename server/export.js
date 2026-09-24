@@ -9,7 +9,7 @@
 const fs = require("fs");
 const path = require("path");
 const ExcelJS = require("exceljs");
-const { FILE_DIR } = require("./db");
+const { FILE_DIR, filesOf } = require("./db");
 
 const MONEY_FMT = "#,##0.00";
 const DATE_FMT = 'yyyy"年"m"月"d"日"';
@@ -22,7 +22,6 @@ const yuanText = (cents) => (cents / 100).toFixed(2);
 const sumCents = (list) => list.reduce((s, r) => s + r.amount_cents, 0);
 // "YYYY-MM-DD" → UTC 零点的 Date，ExcelJS 按 UTC 换算成 Excel 日期，不受服务器时区影响
 const toDate = (ymd) => { const [y, m, d] = ymd.split("-").map(Number); return new Date(Date.UTC(y, m - 1, d)); };
-const filesOf = (r) => { try { return JSON.parse(r.files || "[]"); } catch (e) { return []; } };
 
 // Excel 工作表名：≤31 字符、不能含 \/?*[]:、不能以单引号开头结尾、不能叫 History，
 // 而且不区分大小写地不能重名（"Tom"/"tom" 并存 Excel 打开会报要修复）

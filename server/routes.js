@@ -4,7 +4,9 @@
  *   员工提交报销（类别/金额/日期/事由/发票图片）→ 审批人（固定职位，暂时只有管理员）通过或驳回
  *   → 月底在「统计」里按人看已通过的金额 → 确认「已报销」（标记为已报销）
  *   → 再问要不要删除这批记录和发票图片（删了不占空间；保留的以后也能在「结清记录」里删）。
+ *   结清记录本身也能删（连同还保留着的记录和图片）。
  *   另有一个「导出明细」（一个 Excel，发票图片直接嵌在表格里），跟报销流程不绑定。
+ * 发票跟跟单系统一样选完就逐张上传（POST /upload），提交报销时只带文件 id。
  *
  * 谁能做什么：
  *   - 所有员工：提交报销；看、改、删自己没通过的单（已通过/已报销的不能再改/删，免得统计对不上）
@@ -26,7 +28,7 @@ const express = require("express");
 const multer = require("multer");
 const fs = require("fs");
 const path = require("path");
-const { db, tx, uid, users, FILE_DIR, TMP_DIR } = require("./db");
+const { db, tx, uid, users, filesOf, FILE_DIR, TMP_DIR } = require("./db");
 const A = require("./auth");
 const P = require("./push");
 const { buildExport } = require("./export");
@@ -40,8 +42,13 @@ const money = (cents) => {
   const [i, d] = (Math.abs(cents) / 100).toFixed(2).split(".");
   return (cents < 0 ? "-" : "") + "¥" + i.replace(/\B(?=(\d{3})+(?!\d))/g, ",") + "." + d;
 };
-const filesOf = (r) => { try { return JSON.parse(r.files || "[]"); } catch (e) { return []; } };
 const getClaim = (id) => db.prepare("SELECT * FROM claims WHERE id = ?").get(String(id || ""));
+// 这个人有权看的单；没有或看不到一律 404（不透露别人的单存不存在）
+function visibleClaim(u, id) {
+  const r = getClaim(id);
+  if (!r || !canView(u, r)) throw bad("报销单不存在或已删除", 404);
+  return r;
+}
 const claimDir = (id) => path.join(FILE_DIR, id);
 const inList = (arr) => arr.map(() => "?").join(",");
 const idList = (v) => [...new Set((Array.isArray(v) ? v : []).map(String))].slice(0, 5000);
@@ -60,24 +67,15 @@ const settleable = (r) => r.status === "approved";
 const canSettle = (u, r) => settleable(r) && A.isApprover(u);
 // 管理员不是审批人时点到了要操作的接口：告诉他这是只读，别以为是坏了
 const notApproverMsg = (u) => (A.isAdmin(u) ? "你现在只能查看，审批和报销要由审批人来操作" : "只有审批人可以操作");
-function approverRequired(req, res, next) {
-  if (!A.isApprover(req.user)) return res.status(403).json({ error: notApproverMsg(req.user) });
-  next();
-}
-// 只看不改的接口（审批列表、统计、结清记录、导出）：审批人和管理员都放行
-function approvalViewRequired(req, res, next) {
-  if (!A.canViewApprovals(req.user)) return res.status(403).json({ error: "没有权限" });
-  next();
-}
-function adminRequired(req, res, next) {
-  if (!A.isAdmin(req.user)) return res.status(403).json({ error: "只有管理员可以操作" });
-  next();
-}
+// 接口级权限：ok(user) 不成立就 403，msg 可以是随人变的函数
+const requireUser = (ok, msg) => (req, res, next) =>
+  ok(req.user) ? next() : res.status(403).json({ error: typeof msg === "function" ? msg(req.user) : msg });
+const approverRequired = requireUser(A.isApprover, notApproverMsg);
+// 只看不改的接口（审批列表、统计、结清记录）：审批人、管理员、主管都放行
+const approvalViewRequired = requireUser(A.canViewApprovals, "没有权限");
+const adminRequired = requireUser(A.isAdmin, "只有管理员可以操作");
 // 员工管理（查看名单 + 新增 + 编辑）：管理员和审批人都能做
-function staffManagerRequired(req, res, next) {
-  if (!A.isAdmin(req.user) && !A.isApprover(req.user)) return res.status(403).json({ error: "只有管理员和审批人可以管理员工" });
-  next();
-}
+const staffManagerRequired = requireUser((u) => A.isAdmin(u) || A.isApprover(u), "只有管理员和审批人可以管理员工");
 const approverIds = () => users.active().filter(A.isApprover).map((x) => x.id);
 const PHONE_RE = /^1[3-9]\d{9}$/;
 
@@ -211,34 +209,33 @@ router.get("/staff", A.authRequired, staffManagerRequired, (req, res) => {
   res.json({ roles: users.roles(), list: users.all().filter((u) => !u.deleted).map(staffPublic) });
 });
 
-router.post("/staff", A.authRequired, staffManagerRequired, (req, res) => {
-  const b = req.body || {};
+// 新增和编辑共用：姓名、手机号、岗位；手机号不能跟别的在职员工撞（selfId 是正在编辑的人自己）
+function parseStaffBody(body, selfId) {
+  const b = body || {};
   const name = String(b.name || "").trim().slice(0, 40);
   const phone = String(b.phone || "").trim();
   const role = String(b.role || "").trim();
   if (!name) throw bad("请填写姓名");
   if (!PHONE_RE.test(phone)) throw bad("手机号格式不对");
   if (role !== "admin" && !users.roles().some((r) => r.k === role)) throw bad("请选择岗位");
-  if (users.byPhone(phone)) throw bad("这个手机号已经是员工了");
-  const u = users.create({ name, phone, password_hash: A.hashPassword(DEFAULT_PASSWORD), role });
+  const dup = users.byPhone(phone);
+  if (dup && dup.id !== selfId) throw bad(selfId ? "这个手机号已经是别的员工了" : "这个手机号已经是员工了");
+  return { name, phone, role };
+}
+
+router.post("/staff", A.authRequired, staffManagerRequired, (req, res) => {
+  const f = parseStaffBody(req.body);
+  const u = users.create(Object.assign(f, { password_hash: A.hashPassword(DEFAULT_PASSWORD) }));
   res.json({ user: staffPublic(u) });
 });
 
 router.put("/staff/:id", A.authRequired, staffManagerRequired, (req, res) => {
   const target = users.byId(req.params.id);
   if (!target) throw bad("这个员工不存在");
-  const b = req.body || {};
-  const name = String(b.name || "").trim().slice(0, 40);
-  const phone = String(b.phone || "").trim();
-  const role = String(b.role || "").trim();
-  const password = String(b.password || "");
-  if (!name) throw bad("请填写姓名");
-  if (!PHONE_RE.test(phone)) throw bad("手机号格式不对");
-  if (role !== "admin" && !users.roles().some((r) => r.k === role)) throw bad("请选择岗位");
-  const dup = users.byPhone(phone);
-  if (dup && dup.id !== target.id) throw bad("这个手机号已经是别的员工了");
+  const f = parseStaffBody(req.body, target.id);
+  const password = String((req.body || {}).password || "");
   if (password && password.length < 6) throw bad("密码至少 6 位");
-  const u = users.update(target.id, { name, phone, role, password_hash: password ? A.hashPassword(password) : null });
+  const u = users.update(target.id, Object.assign(f, { password_hash: password ? A.hashPassword(password) : null }));
   res.json({ user: staffPublic(u) });
 });
 
@@ -250,29 +247,24 @@ router.delete("/staff/:id", A.authRequired, staffManagerRequired, (req, res) => 
   res.json({ user: staffPublic(u) });
 });
 
-/* ---------------- 提交 / 修改 / 删除 ---------------- */
-const MIME_EXT = { "image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp", "image/gif": ".gif",
-  "image/heic": ".heic", "image/heif": ".heif", "application/pdf": ".pdf" };
+/* ---------------- 发票上传 ----------------
+ * 跟跟单系统一样只收图片：选完就逐张上传（前端已压到长边 2000px），表单里显示进度、失败可重试。
+ * 文件先放在临时目录，uploads 表记着是谁传的；提交报销时按 id 认领，没人认领的一天后自动清掉。
+ * HEIC 前端会先转成 JPEG，转不了就提示换格式，服务端不收。以前传过的 PDF 还留在老单子上，照样能看、能导出。 */
+const MIME_EXT = { "image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp", "image/gif": ".gif" };
+const FILE_ID_RE = /^[A-Za-z0-9_-]+\.[a-z]+$/;
 const upload = multer({
-  storage: multer.diskStorage({ destination: TMP_DIR, filename: (req, f, cb) => cb(null, uid()) }),
-  limits: { fileSize: 25 * 1024 * 1024, files: MAX_FILES, fields: 30 },
+  storage: multer.diskStorage({ destination: TMP_DIR, filename: (req, f, cb) => cb(null, uid() + MIME_EXT[f.mimetype]) }),
+  limits: { fileSize: 8 * 1024 * 1024, files: 1, fields: 5 },
   fileFilter: (req, f, cb) => cb(null, !!MIME_EXT[f.mimetype])
 });
-// 上传中途出错时把已经落到临时目录的文件清掉（已经挪进报销单目录的，rm 旧路径是无害的空操作）
-function withUpload(handler) {
-  return [upload.array("files", MAX_FILES), (req, res, next) => {
-    try { handler(req, res, next); }
-    catch (e) { next(e); }
-    finally { for (const f of req.files || []) fs.rm(f.path, { force: true }, () => { }); }
-  }];
-}
 // busboy 默认按 latin1 解析文件名，中文会变乱码；能按 UTF-8 还原就还原
 const fixName = (s) => {
   s = String(s || "");
   const t = Buffer.from(s, "latin1").toString("utf8");
   return (/[\u0080-\u00ff]/.test(s) && !t.includes("\uFFFD") ? t : s).slice(0, 120);
 };
-// 不信浏览器报的类型：看文件头几个字节，确实是图片/PDF 才收
+// 不信浏览器报的类型：看文件头几个字节，确实是图片才收
 function sniffOk(filePath, mime) {
   const b = Buffer.alloc(16);
   const fd = fs.openSync(filePath, "r");
@@ -283,25 +275,49 @@ function sniffOk(filePath, mime) {
     case "image/png": return b[0] === 0x89 && s(1, 4) === "PNG";
     case "image/gif": return s(0, 4) === "GIF8";
     case "image/webp": return s(0, 4) === "RIFF" && s(8, 12) === "WEBP";
-    case "image/heic": case "image/heif": return s(4, 8) === "ftyp";
-    case "application/pdf": return s(0, 5) === "%PDF-";
     default: return false;
   }
 }
-function checkFiles(files) {
-  for (const f of files) {
-    if (!sniffOk(f.path, f.mimetype)) throw bad(`「${fixName(f.originalname)}」不是有效的图片或 PDF`);
+
+router.post("/upload", A.authRequired, upload.single("file"), (req, res) => {
+  const f = req.file;
+  if (!f) throw bad("只支持 JPG / PNG / WebP / GIF 格式的图片");
+  const name = fixName(f.originalname) || f.filename;
+  if (!sniffOk(f.path, f.mimetype)) {
+    fs.rmSync(f.path, { force: true });
+    throw bad(`「${name}」不是有效的图片`);
   }
-}
-function storeFiles(claimId, files) {
-  if (!files.length) return [];
-  fs.mkdirSync(claimDir(claimId), { recursive: true });
-  return files.map((f) => {
-    const id = uid() + MIME_EXT[f.mimetype];
-    fs.renameSync(f.path, path.join(claimDir(claimId), id));
-    return { id, name: fixName(f.originalname), type: f.mimetype, size: f.size };
+  db.prepare("INSERT INTO uploads(id,user_id,name,type,size,created_at) VALUES(?,?,?,?,?,?)")
+    .run(f.filename, req.user.id, name, f.mimetype, f.size, Date.now());
+  res.json({ id: f.filename, name, type: f.mimetype, size: f.size });
+});
+
+/* ---------------- 提交 / 修改 / 删除 ---------------- */
+// ids：前端按显示顺序给的文件 id。报销单上原有的照留；新的必须是本人传上来、还没被认领的
+function pickFiles(me, ids, old) {
+  if (!Array.isArray(ids)) throw bad("缺少发票清单，请刷新后重试");
+  ids = [...new Set(ids.map(String))];
+  if (ids.length > MAX_FILES) throw bad(`一张报销单最多 ${MAX_FILES} 个文件`);
+  const oldById = new Map(old.map((x) => [x.id, x]));
+  const staged = [];
+  const files = ids.map((id) => {
+    if (oldById.has(id)) return oldById.get(id);
+    const u = FILE_ID_RE.test(id) ? db.prepare("SELECT * FROM uploads WHERE id=? AND user_id=?").get(id, me.id) : null;
+    if (!u || !fs.existsSync(path.join(TMP_DIR, id))) throw bad("有发票文件已失效，请删掉后重新添加");
+    staged.push(u.id);
+    return { id: u.id, name: u.name, type: u.type, size: u.size };
   });
+  return { files, staged };
 }
+// 把认领的文件从临时目录挪进报销单目录（同一块盘，rename 是原子的），写库时再删 uploads 记录
+function moveStaged(claimId, staged) {
+  if (!staged.length) return;
+  fs.mkdirSync(claimDir(claimId), { recursive: true });
+  for (const id of staged) fs.renameSync(path.join(TMP_DIR, id), path.join(claimDir(claimId), id));
+}
+const dropStaged = (staged) => {
+  if (staged.length) db.prepare(`DELETE FROM uploads WHERE id IN (${inList(staged)})`).run(...staged);
+};
 // 严格的日期：真实存在的日子（没有 2 月 30 日），2000 年以后，不能是未来（留两天时区余量）
 function validYmd(s) {
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(s || ""));
@@ -334,49 +350,50 @@ function notifySubmitted(me, f, claimId, edited) {
     { title: "新的报销待审批", url: "/?v=approve", tag: "bx-" + claimId });
 }
 
-router.post("/claims", A.authRequired, ...withUpload((req, res) => {
+router.post("/claims", A.authRequired, (req, res) => {
   const me = req.user;
   const f = parseClaimBody(req);
-  checkFiles(req.files || []);
+  const { files, staged } = pickFiles(me, (req.body || {}).files || [], []);
   const id = uid();
   const self = A.isApprover(me);
   const now = Date.now();
-  const files = storeFiles(id, req.files || []);
-  db.prepare(`INSERT INTO claims(id,user_id,user_name,approver_id,approver_name,category,amount_cents,spent_on,reason,files,status,created_at,decided_at,updated_at)
-    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
-    .run(id, me.id, me.name, self ? me.id : "", self ? me.name : "", f.category, f.cents, f.spentOn, f.reason,
-      JSON.stringify(files), self ? "approved" : "pending", now, self ? now : null, now);
+  moveStaged(id, staged);
+  tx(() => {
+    db.prepare(`INSERT INTO claims(id,user_id,user_name,approver_id,approver_name,category,amount_cents,spent_on,reason,files,status,created_at,decided_at,updated_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+      .run(id, me.id, me.name, self ? me.id : "", self ? me.name : "", f.category, f.cents, f.spentOn, f.reason,
+        JSON.stringify(files), self ? "approved" : "pending", now, self ? now : null, now);
+    dropStaged(staged);
+  });
   if (!self) notifySubmitted(me, f, id);
   res.json({ claim: claimPublic(getClaim(id), me) });
-}));
+});
 
-router.put("/claims/:id", A.authRequired, ...withUpload((req, res) => {
+router.put("/claims/:id", A.authRequired, (req, res) => {
   const me = req.user;
   const r = getClaim(req.params.id);
   if (!r || !isOwner(me, r)) throw bad("报销单不存在", 404);
   if (!canEdit(me, r)) throw bad("已通过或已报销的单子不能再修改");
   const f = parseClaimBody(req);
-  // keepFiles：前端保留下来的老文件 id 数组。格式不对就整个拒绝，不能当成"全部删掉"
-  let keepIds;
-  try { keepIds = JSON.parse(req.body.keepFiles); } catch (e) { keepIds = null; }
-  if (!Array.isArray(keepIds)) throw bad("缺少保留文件清单，请刷新后重试");
-  checkFiles(req.files || []);
-  const keep = new Set(keepIds.map(String));
+  // files 必须是完整清单：没带或格式不对就整个拒绝，不能当成"全部删掉"
   const old = filesOf(r);
-  const kept = old.filter((x) => keep.has(x.id));
-  if (kept.length + (req.files || []).length > MAX_FILES) throw bad(`一张报销单最多 ${MAX_FILES} 个文件`);
-  const files = kept.concat(storeFiles(r.id, req.files || []));
+  const { files, staged } = pickFiles(me, (req.body || {}).files, old);
   const self = A.isApprover(me);
   const v = nextVersion(r);
-  db.prepare(`UPDATE claims SET approver_id=?, approver_name=?, category=?, amount_cents=?, spent_on=?, reason=?, files=?,
-      status=?, reject_reason=NULL, decided_at=?, updated_at=? WHERE id=?`)
-    .run(self ? me.id : "", self ? me.name : "", f.category, f.cents, f.spentOn, f.reason, JSON.stringify(files),
-      self ? "approved" : "pending", self ? v : null, v, r.id);
+  moveStaged(r.id, staged);
+  tx(() => {
+    db.prepare(`UPDATE claims SET approver_id=?, approver_name=?, category=?, amount_cents=?, spent_on=?, reason=?, files=?,
+        status=?, reject_reason=NULL, decided_at=?, updated_at=? WHERE id=?`)
+      .run(self ? me.id : "", self ? me.name : "", f.category, f.cents, f.spentOn, f.reason, JSON.stringify(files),
+        self ? "approved" : "pending", self ? v : null, v, r.id);
+    dropStaged(staged);
+  });
   // 数据库更新成功之后才删掉被移除的旧文件
+  const keep = new Set(files.map((x) => x.id));
   for (const x of old) if (!keep.has(x.id)) try { fs.rmSync(path.join(claimDir(r.id), x.id), { force: true }); } catch (e) { }
   if (!self) notifySubmitted(me, f, r.id, r.status === "rejected" ? "修改后重新提交了" : "修改了");
   res.json({ claim: claimPublic(getClaim(r.id), me) });
-}));
+});
 
 function removeClaims(ids) {
   if (!ids.length) return;
@@ -390,8 +407,7 @@ const removeClaimFiles = (ids) => ids.forEach((id) => {
 });
 
 router.delete("/claims/:id", A.authRequired, (req, res) => {
-  const r = getClaim(req.params.id);
-  if (!r || !canView(req.user, r)) throw bad("报销单不存在", 404);
+  const r = visibleClaim(req.user, req.params.id);
   if (!canDelete(req.user, r)) throw bad("已通过或已报销的单子不能删除");
   tx(() => removeClaims([r.id]));
   removeClaimFiles([r.id]);
@@ -414,24 +430,27 @@ router.get("/claims/approvals", A.authRequired, approvalViewRequired, (req, res)
 });
 
 router.get("/claims/:id", A.authRequired, (req, res) => {
-  const r = getClaim(req.params.id);
-  if (!r || !canView(req.user, r)) throw bad("报销单不存在", 404);
+  const r = visibleClaim(req.user, req.params.id);
   res.json({ claim: claimPublic(r, req.user) });
 });
 
 /* ---------------- 审批（只有审批人能操作，管理员只能看） ---------------- */
 const STALE_MSG = "这张单刚被修改过（金额或内容可能变了），请刷新后重新查看再审批";
-function approve(me, r, version) {
-  if (r.status === "settled") throw bad("这张单已经报销了");
+// 通过或驳回：记下实际审批的人、换新版本号、通知报销人（自己的单不通知）。已经是这个状态就什么都不做，返回 false。
+// 通过要核对版本号（审批人看到的必须就是现在的，钱不能批错）；驳回不用
+function decide(me, r, status, opts) {
+  const reason = (opts && opts.reason) || "";
+  if (r.status === "settled") throw bad(status === "approved" ? "这张单已经报销了" : "这张单已经报销了，不能再驳回");
   if (!canDecide(me, r)) throw bad(notApproverMsg(me), 403);
-  if (Number(version) !== versionOf(r)) throw bad(STALE_MSG, 409);
-  if (r.status === "approved") return false;
+  if (status === "approved" && Number(opts && opts.version) !== versionOf(r)) throw bad(STALE_MSG, 409);
+  if (r.status === status) return false;
   const v = nextVersion(r);
-  db.prepare("UPDATE claims SET status='approved', approver_id=?, approver_name=?, reject_reason=NULL, decided_at=?, updated_at=? WHERE id=?")
-    .run(me.id, me.name, v, v, r.id);
+  db.prepare("UPDATE claims SET status=?, approver_id=?, approver_name=?, reject_reason=?, decided_at=?, updated_at=? WHERE id=?")
+    .run(status, me.id, me.name, reason || null, v, v, r.id);
   if (r.user_id !== me.id) {
-    notify([r.user_id], `你的报销 ${r.category} ${money(r.amount_cents)} 已通过（${me.name}）`, r.id,
-      { title: "报销已通过", url: "/?v=home", tag: "bx-" + r.id });
+    const ok = status === "approved";
+    notify([r.user_id], `你的报销 ${r.category} ${money(r.amount_cents)} ${ok ? `已通过（${me.name}）` : `被驳回${reason ? "：" + reason : ""}`}`, r.id,
+      { title: ok ? "报销已通过" : "报销被驳回", url: "/?v=home", tag: "bx-" + r.id });
   }
   return true;
 }
@@ -443,35 +462,22 @@ router.post("/claims/approve-batch", A.authRequired, approverRequired, (req, res
   for (const it of items) {
     const r = getClaim(it && it.id);
     if (!r || r.status !== "pending") continue;
-    if (Number(it.version) !== versionOf(r)) { skipped.push(r.id); continue; }
-    if (approve(req.user, r, it.version)) count++;
+    try { if (decide(req.user, r, "approved", { version: it.version })) count++; }
+    catch (e) { if (e.status !== 409) throw e; skipped.push(r.id); }
   }
   res.json({ count, skipped });
 });
 
 router.post("/claims/:id/approve", A.authRequired, (req, res) => {
-  const r = getClaim(req.params.id);
-  if (!r || !canView(req.user, r)) throw bad("报销单不存在或已删除", 404);
-  approve(req.user, r, (req.body || {}).version);
+  const r = visibleClaim(req.user, req.params.id);
+  decide(req.user, r, "approved", { version: (req.body || {}).version });
   res.json({ claim: claimPublic(getClaim(r.id), req.user) });
 });
 
 router.post("/claims/:id/reject", A.authRequired, (req, res) => {
-  const me = req.user;
-  const r = getClaim(req.params.id);
-  if (!r || !canView(me, r)) throw bad("报销单不存在或已删除", 404);
-  if (r.status === "settled") throw bad("这张单已经报销了，不能再驳回");
-  if (!canDecide(me, r)) throw bad(notApproverMsg(me), 403);
-  if (r.status === "rejected") return res.json({ claim: claimPublic(r, me) });
-  const reason = String((req.body || {}).reason || "").trim().slice(0, 200);
-  const v = nextVersion(r);
-  db.prepare("UPDATE claims SET status='rejected', approver_id=?, approver_name=?, reject_reason=?, decided_at=?, updated_at=? WHERE id=?")
-    .run(me.id, me.name, reason || null, v, v, r.id);
-  if (r.user_id !== me.id) {
-    notify([r.user_id], `你的报销 ${r.category} ${money(r.amount_cents)} 被驳回${reason ? "：" + reason : ""}`, r.id,
-      { title: "报销被驳回", url: "/?v=home", tag: "bx-" + r.id });
-  }
-  res.json({ claim: claimPublic(getClaim(r.id), me) });
+  const r = visibleClaim(req.user, req.params.id);
+  decide(req.user, r, "rejected", { reason: String((req.body || {}).reason || "").trim().slice(0, 200) });
+  res.json({ claim: claimPublic(getClaim(r.id), req.user) });
 });
 
 /* ---------------- 月底统计 / 导出 / 已报销（管理员能看数字，导出和确认报销只有审批人能做） ---------------- */
@@ -530,7 +536,7 @@ router.post("/export", A.authRequired, approverRequired, async (req, res, next) 
 router.post("/settle", A.authRequired, approverRequired, (req, res) => {
   const me = req.user;
   const items = Array.isArray((req.body || {}).items) ? req.body.items.slice(0, 5000) : [];
-  const ids = [...new Set(items.map((it) => String(it && it.id)))];
+  const ids = idList(items.map((it) => it && it.id));
   if (!ids.length) throw bad("没有选中要报销的单子");
   const rows = db.prepare(`SELECT * FROM claims WHERE id IN (${inList(ids)})`).all(...ids);
   const byId = new Map(rows.map((r) => [r.id, r]));
@@ -574,12 +580,29 @@ router.get("/settlements", A.authRequired, approvalViewRequired, (req, res) => {
   });
 });
 
+function getSettlement(id) {
+  const s = db.prepare("SELECT * FROM settlements WHERE id = ?").get(String(id || ""));
+  if (!s) throw bad("结清记录不存在", 404);
+  return s;
+}
+const keptIds = (s) => db.prepare("SELECT id FROM claims WHERE settlement_id=? AND status='settled'").all(s.id).map((r) => r.id);
+
 // 删除一次报销里保留下来的记录和发票图片（结清记录那一行汇总仍然留着）
 router.post("/settlements/:id/purge", A.authRequired, approverRequired, (req, res) => {
-  const s = db.prepare("SELECT * FROM settlements WHERE id = ?").get(String(req.params.id || ""));
-  if (!s) throw bad("结清记录不存在", 404);
-  const ids = db.prepare("SELECT id FROM claims WHERE settlement_id=? AND status='settled'").all(s.id).map((r) => r.id);
+  const ids = keptIds(getSettlement(req.params.id));
   tx(() => removeClaims(ids));
+  removeClaimFiles(ids);
+  res.json({ count: ids.length });
+});
+
+// 删除结清记录这一行；这次报销还保留着的记录和发票图片一起删掉
+router.delete("/settlements/:id", A.authRequired, approverRequired, (req, res) => {
+  const s = getSettlement(req.params.id);
+  const ids = keptIds(s);
+  tx(() => {
+    removeClaims(ids);
+    db.prepare("DELETE FROM settlements WHERE id = ?").run(s.id);
+  });
   removeClaimFiles(ids);
   res.json({ count: ids.length });
 });

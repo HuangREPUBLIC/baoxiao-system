@@ -10,6 +10,7 @@
  * - 测试环境（NODE_ENV=test）：直接在 users 表里种几个测试账号，不用再造假的跟单库。
  *
  * 发票图片存磁盘 DATA_DIR/bx_files/<报销单id>/<文件id>.<后缀>，库里只记文件清单。
+ * 选完图片就先逐张传到 bx_tmp（uploads 表记着是谁传的），提交报销时才挪进报销单目录；一天没被认领就清掉。
  * 确认「已报销」后先标记为已报销，再由操作的人决定要不要把记录和图片删掉（删了就不占空间）。
  * settings 表存本系统自己的设置：管理员任命的审批人 approver_id、员工岗位定义 roles。
  */
@@ -94,6 +95,16 @@ db.exec(`
   );
   CREATE INDEX IF NOT EXISTS idx_push_user ON push_subscriptions(user_id);
 
+  -- 已上传、还没挂到报销单上的发票文件（文件在 bx_tmp/<id>）
+  CREATE TABLE IF NOT EXISTS uploads (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    type TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+  );
+
   -- 系统设置：目前只有 approver_id（管理员任命的审批人，空 = 还没任命）
   CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 `);
@@ -108,6 +119,9 @@ for (const [col, type] of [["updated_at", "INTEGER"], ["settled_at", "INTEGER"],
 }
 db.exec("UPDATE claims SET updated_at = COALESCE(decided_at, created_at) WHERE updated_at IS NULL");
 db.exec("CREATE INDEX IF NOT EXISTS idx_claims_settlement ON claims(settlement_id)");
+
+// 报销单上的发票清单（files 列是 JSON），接口和导出共用
+const filesOf = (r) => { try { return JSON.parse(r.files || "[]"); } catch (e) { return []; } };
 
 // 事务包一层：出错回滚，报销（改多条单子+写结清记录）要么全成功要么全不动
 function tx(fn) {
@@ -136,6 +150,9 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_users_phone ON users(phone);
 `);
 
+const insertUser = (u) => db.prepare("INSERT OR IGNORE INTO users(id,name,phone,password_hash,role,deleted,created_at) VALUES(?,?,?,?,?,?,?)")
+  .run(u.id, u.name, u.phone, u.password_hash, u.role, u.deleted, u.created_at);
+
 function seedTestUsers() {
   const hash = bcrypt.hashSync("123456", 4);
   const seed = [
@@ -145,10 +162,7 @@ function seedTestUsers() {
     ["u_wang", "王五", "13800000003", "follower", 0],
     ["u_gone", "已离职", "13800000009", "sales", 1]
   ];
-  for (const [id, name, phone, role, deleted] of seed) {
-    db.prepare("INSERT OR IGNORE INTO users(id,name,phone,password_hash,role,deleted,created_at) VALUES(?,?,?,?,?,?,?)")
-      .run(id, name, phone, hash, role, deleted, Date.now());
-  }
+  for (const [id, name, phone, role, deleted] of seed) insertUser({ id, name, phone, password_hash: hash, role, deleted, created_at: Date.now() });
   settings.set("roles", JSON.stringify([
     { k: "sales", label: "业务员", template: "sales" },
     { k: "follower", label: "下厂员", template: "follower" },
@@ -171,10 +185,7 @@ function migrateFromGendanIfNeeded() {
     const rows = g.prepare("SELECT id, name, phone, password_hash, role, deleted, created_at FROM users").all();
     const rolesRow = g.prepare("SELECT value FROM settings WHERE key = 'roles'").get();
     tx(() => {
-      for (const r of rows) {
-        db.prepare("INSERT OR IGNORE INTO users(id,name,phone,password_hash,role,deleted,created_at) VALUES(?,?,?,?,?,?,?)")
-          .run(r.id, r.name, r.phone, r.password_hash, r.role, r.deleted, r.created_at);
-      }
+      for (const r of rows) insertUser(r);
       if (rolesRow) settings.set("roles", rolesRow.value);
     });
     console.log(`[migrate] 已从跟单系统导入 ${rows.length} 个员工账号，以后本系统自己管理员工，不再读跟单系统的库`);
@@ -198,19 +209,13 @@ const users = {
   // 新增员工：管理员和审批人在「我的」里加人，密码哈希在调用前算好传进来
   create: ({ name, phone, password_hash, role }) => {
     const id = uid();
-    db.prepare("INSERT INTO users(id,name,phone,password_hash,role,deleted,created_at) VALUES(?,?,?,?,?,0,?)")
-      .run(id, name, phone, password_hash, role, Date.now());
+    insertUser({ id, name, phone, password_hash, role, deleted: 0, created_at: Date.now() });
     return users.byId(id);
   },
   // 编辑员工：改资料、改岗位，密码留空就是不改；在职/离职不在这里改，走下面的 remove
   update: (id, { name, phone, role, password_hash }) => {
-    if (password_hash) {
-      db.prepare("UPDATE users SET name=?, phone=?, role=?, password_hash=? WHERE id=?")
-        .run(name, phone, role, password_hash, id);
-    } else {
-      db.prepare("UPDATE users SET name=?, phone=?, role=? WHERE id=?")
-        .run(name, phone, role, id);
-    }
+    db.prepare("UPDATE users SET name=?, phone=?, role=?, password_hash=COALESCE(?, password_hash) WHERE id=?")
+      .run(name, phone, role, password_hash || null, id);
     return users.byId(id);
   },
   // 删除员工：不是真删行，标记离职——报销记录上还是照样显示得出名字
@@ -220,11 +225,12 @@ const users = {
 };
 
 /* ================= 定期清理 =================
- * 通知只是提醒：已读的留 30 天，未读的最多留 90 天。上传中途断掉留下的临时文件超过 1 天就删。 */
+ * 通知只是提醒：已读的留 30 天，未读的最多留 90 天。传上来却没提交（或中途断掉）的临时文件超过 1 天就删。 */
 function cleanup() {
   const day = 86400000, now = Date.now();
   db.prepare("DELETE FROM notifications WHERE (read_at IS NOT NULL AND created_at < ?) OR created_at < ?")
     .run(now - 30 * day, now - 90 * day);
+  db.prepare("DELETE FROM uploads WHERE created_at < ?").run(now - day);
   for (const f of fs.readdirSync(TMP_DIR)) {
     const p = path.join(TMP_DIR, f);
     try { if (fs.statSync(p).mtimeMs < now - day) fs.rmSync(p, { recursive: true, force: true }); } catch (e) { }
@@ -233,4 +239,4 @@ function cleanup() {
 cleanup();
 setInterval(cleanup, 6 * 3600 * 1000).unref();
 
-module.exports = { db, tx, uid, users, settings, DATA_DIR, FILE_DIR, TMP_DIR };
+module.exports = { db, tx, uid, users, settings, filesOf, DATA_DIR, FILE_DIR, TMP_DIR };

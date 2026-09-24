@@ -26,7 +26,6 @@ const CATEGORIES = [
   { k: "其他", c: "#64748B", ic: "dots" }
 ];
 const STATUS = { pending: ["待审批", "warn"], approved: ["已通过", "ok"], rejected: ["已驳回", "off"], settled: ["已报销", "done"] };
-const OK_TYPES = /^(image\/(jpeg|png|webp|gif|heic|heif)|application\/pdf)$/;
 
 const lsGet = k => { try { return localStorage.getItem(k); } catch (e) { return null; } };
 const lsSet = (k, v) => { try { if (v === null) localStorage.removeItem(k); else localStorage.setItem(k, v); } catch (e) { } };
@@ -142,6 +141,7 @@ const ICONS = {
   trash: `<path d="M3.5 6h17M8.5 6V4h7v2M6 6l1 14h10l1-14M10 10.5v5.5M14 10.5v5.5"/>`,
   edit: `<path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M13.5 6.5l4 4"/>`,
   download: `<path d="M12 4v11M7.5 10.5 12 15l4.5-4.5"/><path d="M5 19.5h14"/>`,
+  retry: `<path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 5v6h-6"/>`,
   chev: `<path d="M9.5 6l6 6-6 6"/>`,
   back: `<path d="M14.5 5.5 8 12l6.5 6.5"/>`,
   install: `<rect x="7" y="2.5" width="10" height="19" rx="2.2"/><path d="M12 7.5v7M9 11.5l3 3 3-3"/>`,
@@ -177,99 +177,492 @@ async function api(method, path, body) {
   if (!r.ok) throw Object.assign(j || { error: "请求失败" }, { status: r.status });
   return j;
 }
-// 带上传进度的提交（发票照片多、4G 网慢时，按钮上显示百分比，免得以为卡死）
-function apiUpload(method, path, formData, onProgress) {
-  return new Promise((resolve, reject) => {
-    const x = new XMLHttpRequest();
-    x.open(method, "/api" + path);
-    if (state.token) x.setRequestHeader("Authorization", "Bearer " + state.token);
-    if (x.upload && onProgress) x.upload.onprogress = e => { if (e.lengthComputable) onProgress(e.loaded / e.total); };
-    x.onload = () => {
-      let j = null; try { j = JSON.parse(x.responseText); } catch (e) { }
-      if (x.status === 401) { A.forceLogout(); return reject({ error: "登录已失效，请重新登录" }); }
-      if (x.status >= 200 && x.status < 300) resolve(j); else reject(j || { error: "提交失败（" + x.status + "）" });
-    };
-    x.onerror = () => reject({ error: "网络不通，请稍后再试" });
-    x.send(formData);
-  });
-}
-
-/* ================= 发票缩略图 + 大图查看（跟单系统同一套逻辑） ================= */
+/* ================= 发票：选择、压缩、上传队列、缩略图（跟跟单系统同一套） =================
+ * 只收图片，入口就「拍照」「相册」两个。选完就逐张上传：先出本地预览和进度条，失败的格子可重试；
+ * 压缩串行（低端机内存），上传并发 3 张，按选择顺序落位。图片压成长边 2000px 的 JPEG（顺带去掉 GPS 等 EXIF），
+ * GIF 原样上传；提交报销时只带文件 id。以前传过的 PDF 照样能显示、能点开。 */
+const MAX_FILES = 60;                        // 同服务端：一张报销单最多挂多少张
+const PHOTO_MAX_EDGE = 2000;
+const PHOTO_MAX_BYTES = 8 * 1024 * 1024;     // 同服务端单张上限
+const isHeic = f => /hei[cf]/i.test(f.type || "") || /\.hei[cf]$/i.test(f.name || "");
+// 部分安卓选出的文件 type 为空，再看扩展名
+const looksLikeImage = f => !!f && (/^image\//.test(f.type || "") || /\.(jpe?g|png|gif|webp|hei[cf]|bmp)$/i.test(f.name || ""));
 const isImg = f => /^image\//.test(f.type || "");
 const extOf = f => /pdf/.test(f.type || "") ? "PDF" : ((String(f.name || "").split(".").pop() || "文件").toUpperCase().slice(0, 5));
-// files: [{url, type, name}]；removeFor(i) 返回删除按钮的 onclick 代码（编辑时才传）
-function thumbsHtml(files, removeFor) {
-  const gallery = files.filter(isImg).map(f => f.url);
-  return files.map((f, i) => {
-    const x = removeFor ? `<button type="button" class="ph-x" aria-label="移除" onclick="event.stopPropagation();${removeFor(i)}">✕</button>` : "";
-    if (isImg(f)) {
-      // HEIC 在非苹果浏览器里显示不出来，onerror 时退回成一个「HEIC」文件块
-      return `<div class="ph-thumb"><img src="${esc(f.url)}" alt="发票" loading="lazy"
-        data-gallery="${esc(JSON.stringify(gallery))}" data-i="${gallery.indexOf(f.url)}"
-        onclick="A.lightboxFromEl(this)" onerror="this.parentNode.className+=' broken'"><span class="ph-broken">${esc(extOf(f))}</span>${x}</div>`;
+
+// 优先 createImageBitmap(按 EXIF 摆正)，不支持再用 <img>；不读成 base64，避免低端机内存爆
+async function decodeImage(file) {
+  if (window.createImageBitmap) {
+    try { return await createImageBitmap(file, { imageOrientation: "from-image" }); } catch (e) { /* 走下面的兜底 */ }
+  }
+  const url = URL.createObjectURL(file);
+  try {
+    const img = new Image();
+    img.decoding = "async";
+    await new Promise((ok, bad) => { img.onload = ok; img.onerror = bad; img.src = url; });
+    return img;
+  } finally { setTimeout(() => URL.revokeObjectURL(url), 0); }
+}
+// 压缩成 JPEG：顺带去掉 GPS 等 EXIF；透明 PNG 铺白底；用完清空画布(iOS 画布内存有上限)。GIF 保留原图
+async function compressImage(file) {
+  if (!looksLikeImage(file)) throw { error: "只能上传图片", noRetry: true };
+  if (/gif$/i.test(file.type || "")) {
+    if (file.size > PHOTO_MAX_BYTES) throw { error: "GIF 动图不能超过 8MB", noRetry: true };
+    return file;
+  }
+  let src;
+  try { src = await decodeImage(file); }
+  catch (e) {
+    throw { noRetry: true, error: isHeic(file)
+      ? "这张是 HEIC 格式照片，当前浏览器打不开。请把相机的照片格式改成「兼容性最佳 / JPG」，或截图后再传"
+      : "这张图片打不开，可能已损坏或格式不支持" };
+  }
+  const w0 = src.width, h0 = src.height;
+  const scale = Math.min(1, PHOTO_MAX_EDGE / Math.max(w0, h0));
+  const w = Math.max(1, Math.round(w0 * scale)), h = Math.max(1, Math.round(h0 * scale));
+  const c = document.createElement("canvas"); c.width = w; c.height = h;
+  const g = c.getContext("2d");
+  g.fillStyle = "#fff"; g.fillRect(0, 0, w, h);
+  g.imageSmoothingQuality = "high";
+  g.drawImage(src, 0, 0, w, h);
+  if (src.close) src.close();
+  const blob = await new Promise(r => c.toBlob(r, "image/jpeg", 0.85));
+  c.width = c.height = 0;
+  if (blob) return blob;
+  if (file.size <= PHOTO_MAX_BYTES && !isHeic(file)) return file;  // 个别浏览器 toBlob 失败时原图直传
+  throw { error: "图片处理失败，请换一张试试", noRetry: true };
+}
+function xhrUpload(url, fd, opts) {
+  opts = opts || {};
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    if (opts.holder) opts.holder.xhr = xhr;
+    xhr.open("POST", url);
+    xhr.setRequestHeader("Authorization", "Bearer " + state.token);
+    if (opts.timeout) xhr.timeout = opts.timeout;
+    if (xhr.upload && opts.onProgress) xhr.upload.onprogress = e => { if (e.lengthComputable && e.total) opts.onProgress(e.loaded / e.total); };
+    xhr.onload = () => {
+      let j = null; try { j = JSON.parse(xhr.responseText); } catch (e) { }
+      if (xhr.status >= 200 && xhr.status < 300 && j) return resolve(j);
+      if (xhr.status === 401) A.forceLogout();
+      reject({ error: (j && j.error) || `上传失败（${xhr.status}）`, fatal: xhr.status >= 400 && xhr.status < 500 });
+    };
+    xhr.onerror = () => reject({ error: "网络出错，上传失败" });
+    xhr.ontimeout = () => reject({ error: "上传超时，网络太慢" });
+    xhr.onabort = () => reject({ error: "已取消", aborted: true });
+    xhr.send(fd);
+  });
+}
+// 文件名保留原名（导出明细里放不进格子的图写名字），后缀跟压缩后的实际格式走
+function uploadName(blob, name) {
+  const ext = { "image/gif": "gif", "image/png": "png", "image/webp": "webp" }[blob.type] || "jpg";
+  return (String(name || "").replace(/\.[^.]*$/, "").slice(0, 80) || "发票") + "." + ext;
+}
+// 网络错误自动重试一次；返回服务端记下的 {id, name, type, size}
+async function uploadWithRetry(it, onProgress) {
+  let lastErr;
+  for (let i = 0; i < 2; i++) {
+    if (it.removed) throw { error: "已取消", aborted: true };
+    try {
+      const fd = new FormData(); fd.append("file", it.blob, uploadName(it.blob, it.name));
+      const j = await xhrUpload("/api/upload", fd, { timeout: 20000 + Math.ceil(it.blob.size / 102400) * 2000, onProgress, holder: it });
+      if (!j.id) throw { error: "上传失败" };
+      return j;
+    } catch (e) { lastErr = e; if (e.fatal || e.aborted) break; }
+  }
+  throw lastErr;
+}
+
+let photoPending = [];  // 还没传完（或失败）的文件，传完按选择顺序落进 state.form.files
+let photoSeq = 0, compressChain = Promise.resolve();
+let upActive = 0; const upWaiters = [];
+async function upSlot() { if (upActive < 3) { upActive++; return; } await new Promise(r => upWaiters.push(r)); }
+function upRelease() { const next = upWaiters.shift(); if (next) next(); else upActive--; }
+
+function repaintPicker() {
+  const f = state.form; if (!f) return;
+  const el = $("f-photos"); if (el) el.innerHTML = pickerInner();
+  const n = f.files.length + photoPending.length;
+  const c = $("f-count"); if (c) c.textContent = n ? n + " 张" : "张数不限";
+}
+function flushPending() {
+  const f = state.form;
+  while (photoPending.length && photoPending[0].status === "done") f.files.push(photoPending.shift().result);
+  repaintPicker();
+}
+async function processPhoto(it) {
+  try {
+    it.status = "work"; repaintPicker();
+    if (!it.blob) {
+      const job = compressChain.then(() => it.removed ? null : compressImage(it.file));
+      compressChain = job.catch(() => { });
+      it.blob = await job;
+      if (it.removed || !it.blob) return;
+      it.file = null;
+      it.preview = URL.createObjectURL(it.blob);
+      repaintPicker();
     }
-    return `<div class="ph-thumb ph-file"><a href="${esc(f.url)}" target="_blank" rel="noopener">${icon("file")}<span>${esc(extOf(f))}</span></a>${x}</div>`;
+    await upSlot();
+    try {
+      if (it.removed) return;
+      it.status = "up"; it.pct = 0; repaintPicker();
+      const r = await uploadWithRetry(it, p => {
+        it.pct = p;
+        const bar = document.querySelector(`#pp-${it.id} .ph-bar i`);
+        if (bar) bar.style.width = Math.round(p * 100) + "%";
+      });
+      // 刚传完的用本地预览显示，不再下载一遍
+      it.result = { id: r.id, name: r.name, type: r.type, url: it.preview, local: true };
+    } finally { upRelease(); }
+    it.status = "done";
+  } catch (e) {
+    if (it.removed) return;
+    it.status = "err"; it.err = (e && e.error) || "上传失败"; it.noRetry = !!(e && e.noRetry);
+    toast(it.err);
+  }
+  if (!it.removed) flushPending();
+}
+// 发票没传完或有失败时不许提交
+function photosBusyMsg() {
+  if (photoPending.some(it => it.status === "err")) return "有照片上传失败，请点「重试」或删掉后再提交";
+  if (photoPending.length) return "发票还在上传，请稍等几秒再提交";
+  return "";
+}
+function resetPhotoPending() {
+  photoPending.forEach(it => { it.removed = true; if (it.xhr) it.xhr.abort(); if (it.preview) URL.revokeObjectURL(it.preview); });
+  photoPending = [];
+}
+
+// 缩略图：图片点开大图，老单子里的 PDF 在新窗口打开；editable 时带删除叉。
+// HEIC（老单子里的）在非苹果浏览器里显示不出来，onerror 时退回成一个「HEIC」文件块
+function photoThumbs(files, editable) {
+  const gallery = files.filter(isImg).map(f => f.url);
+  const gal = esc(JSON.stringify(gallery));
+  return files.map((f, i) => {
+    const x = editable ? `<button type="button" class="ph-x" aria-label="删除第 ${i + 1} 个文件" onclick="A.removeDraftPhoto(${i})">✕</button>` : "";
+    if (!isImg(f)) {
+      return `<div class="ph-thumb"><a class="ph-doc" href="${esc(f.url)}" target="_blank" rel="noopener" aria-label="打开 ${esc(f.name)}">${icon("file")}<span>${esc(extOf(f))}</span></a>${x}</div>`;
+    }
+    return `<div class="ph-thumb"><img src="${esc(f.url)}" alt="发票 ${i + 1}" loading="lazy" decoding="async"
+      data-gallery="${gal}" data-i="${gallery.indexOf(f.url)}" onclick="A.lightboxFromEl(this)"
+      onerror="this.parentNode.classList.add('broken')"><span class="ph-doc ph-broken">${esc(extOf(f))}</span>${x}</div>`;
   }).join("");
 }
-// 大图：双指缩放 + 放大后拖动 + 双击放大/还原（页面本身锁定缩放，这里单独放开）
-function attachLightboxGestures(img) {
-  let scale = 1, tx = 0, ty = 0, mode = null;
-  let startDist = 0, startScale = 1, startX = 0, startY = 0, startTx = 0, startTy = 0, lastTap = 0;
-  const apply = () => { img.style.transform = `translate(${tx}px,${ty}px) scale(${scale})`; };
-  const dist = t => Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY);
-  img.addEventListener("touchstart", (e) => {
-    if (e.touches.length === 2) {
-      mode = "pinch"; startDist = dist(e.touches); startScale = scale; startTx = tx; startTy = ty; e.preventDefault();
-    } else if (e.touches.length === 1) {
-      const now = Date.now();
-      if (now - lastTap < 300) {
-        if (scale > 1) { scale = 1; tx = 0; ty = 0; } else { scale = 2.5; }
-        apply(); e.preventDefault();
-      } else if (scale > 1) {
-        mode = "pan"; startX = e.touches[0].clientX; startY = e.touches[0].clientY; startTx = tx; startTy = ty;
-      }
-      lastTap = now;
-    }
-  }, { passive: false });
-  img.addEventListener("touchmove", (e) => {
-    if (mode === "pinch" && e.touches.length === 2) {
-      scale = Math.min(5, Math.max(1, startScale * dist(e.touches) / startDist)); apply(); e.preventDefault();
-    } else if (mode === "pan" && e.touches.length === 1 && scale > 1) {
-      tx = startTx + (e.touches[0].clientX - startX); ty = startTy + (e.touches[0].clientY - startY); apply(); e.preventDefault();
-    }
-  }, { passive: false });
-  img.addEventListener("touchend", () => { if (scale <= 1) { scale = 1; tx = 0; ty = 0; apply(); } mode = null; });
-  // 电脑上：双击放大/还原，放大后按住拖动
-  img.addEventListener("dblclick", (e) => {
-    e.stopPropagation();
-    if (scale > 1) { scale = 1; tx = 0; ty = 0; } else { scale = 2.5; }
-    img.style.cursor = scale > 1 ? "grab" : "zoom-in"; apply();
-  });
-  img.addEventListener("mousedown", (e) => {
-    if (scale <= 1) return;
-    e.preventDefault();
-    const sx = e.clientX, sy = e.clientY, ox = tx, oy = ty;
-    const move = ev => { tx = ox + ev.clientX - sx; ty = oy + ev.clientY - sy; apply(); };
-    const up = () => { window.removeEventListener("mousemove", move); window.removeEventListener("mouseup", up); };
-    window.addEventListener("mousemove", move); window.addEventListener("mouseup", up);
-  });
-  img.style.cursor = "zoom-in";
+function pendingTile(it) {
+  const err = it.status === "err";
+  return `<div class="ph-thumb ph-pending${err ? " is-err" : ""}" id="pp-${it.id}">
+    ${it.preview ? `<img src="${it.preview}" alt="">` : `<span class="ph-skel"></span>`}
+    ${err ? (it.noRetry ? `<span class="ph-errmsg" title="${esc(it.err)}">无法上传</span>`
+          : `<button type="button" class="ph-retry" title="${esc(it.err)}" onclick="A.retryPhoto(${it.id})">${icon("retry")}<span>重试</span></button>`)
+      : `<span class="ph-bar" aria-label="上传中"><i style="width:${Math.round((it.pct || 0) * 100)}%"></i></span>`}
+    <button type="button" class="ph-x" aria-label="取消这张照片" onclick="A.cancelPhoto(${it.id})">✕</button></div>`;
 }
-function renderLightbox() {
-  let el = $("lightbox");
-  if (!lightbox) { if (el) el.remove(); return; }
-  if (!el) { el = document.createElement("div"); el.id = "lightbox"; el.className = "lightbox"; document.body.appendChild(el); }
-  const photos = lightbox.photos, i = lightbox.i;
-  el.innerHTML = `<div class="lb-bar"><span class="lb-count num">${i + 1} / ${photos.length}</span>
-      <span class="lb-tools"><a class="lb-open" href="${esc(photos[i])}" target="_blank" rel="noopener">原图</a>
-      <button class="lb-close" onclick="A.closeLightbox()" aria-label="关闭">✕</button></span></div>
-    <img class="lb-img" src="${esc(photos[i])}" alt="发票大图">
-    ${photos.length > 1 ? `<button class="lb-nav prev" onclick="event.stopPropagation();A.lbStep(-1)" aria-label="上一张">‹</button>
-      <button class="lb-nav next" onclick="event.stopPropagation();A.lbStep(1)" aria-label="下一张">›</button>` : ""}`;
-  // 只有点黑色背景才关闭；点图片是为了缩放，不关
-  el.onclick = (e) => { if (e.target === el) A.closeLightbox(); };
-  const img = el.querySelector(".lb-img");
-  if (img) attachLightboxGestures(img);
+// 拍照和相册分成两个入口：部分手机（华为）在 multiple 时会隐藏拍照
+function pickerInner() {
+  const f = state.form;
+  const add = (attrs, ic, label) => `<label class="ph-add"><input type="file" accept="image/*"${attrs} hidden onchange="A.addDraftPhotos(this)">
+      <span class="ph-ic">${icon(ic)}</span><span>${label}</span></label>`;
+  return photoThumbs(f.files, true) + photoPending.map(pendingTile).join("") +
+    (f.files.length + photoPending.length >= MAX_FILES ? "" : add(' capture="environment"', "camera", "拍照") + add(" multiple", "image", "相册"));
+}
+
+/* ================= 大图查看器（跟单系统同一套） =================
+ * 手势参照微信/iOS 相册：滑动翻页、双指缩放、双击放大、下拉关闭、单击关闭；
+ * 电脑上滚轮缩放、方向键翻页、Esc 关闭；安卓返回键先关查看器。动画用可打断的临界阻尼弹簧 */
+const LB = { el: null, s: 1, tx: 0, ty: 0, trackX: 0, dy: 0, fade: 1, v: {}, raf: 0, pushed: false, ignorePop: false };
+const lbRaf = window.requestAnimationFrame ? f => window.requestAnimationFrame(f) : f => setTimeout(() => f(Date.now()), 16);
+const lbCaf = window.cancelAnimationFrame ? id => window.cancelAnimationFrame(id) : id => clearTimeout(id);
+const lbNow = () => (window.performance && performance.now) ? performance.now() : Date.now();
+function reducedMotion() { return !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches); }
+function lbCurImg() { return LB.el && LB.el.querySelector('.lb-slide[data-k="0"] img'); }
+function lbSize() { return { w: LB.el ? LB.el.clientWidth || 1 : 1, h: LB.el ? LB.el.clientHeight || 1 : 1 }; }
+// 放大后可拖动的范围
+function lbBounds(s) {
+  const img = lbCurImg(), { w, h } = lbSize();
+  if (!img) return { x: 0, y: 0 };
+  return { x: Math.max(0, (img.offsetWidth * s - w) / 2), y: Math.max(0, (img.offsetHeight * s - h) / 2) };
+}
+const clampN = (v, a, b) => Math.min(b, Math.max(a, v));
+// 越界橡皮筋阻力
+function rubber(over, dim) { const c = 0.55; return (over * dim * c) / (dim + c * Math.abs(over)); }
+function rubberClamp(v, lim, dim) { return v > lim ? lim + rubber(v - lim, dim) : v < -lim ? -lim - rubber(-lim - v, dim) : v; }
+// 按松手速度推算落点，px/s
+function lbProject(v, d) { d = d || 0.995; return (v / 1000) * d / (1 - d); }
+function lbPaint() {
+  const el = LB.el; if (!el) return;
+  const track = el.querySelector(".lb-track");
+  if (track) track.style.transform = `translate3d(${LB.trackX}px,0,0)`;
+  const img = lbCurImg();
+  const shrink = 1 - Math.min(Math.abs(LB.dy) / 1400, 0.3);
+  if (img) img.style.transform = `translate3d(${LB.tx}px,${LB.ty + LB.dy}px,0) scale(${LB.s * shrink})`;
+  const fade = LB.fade * (1 - Math.min(Math.abs(LB.dy) / 420, 0.9));
+  el.style.setProperty("--lb-bg", fade.toFixed(3));
+  el.classList.toggle("lb-zoomed", LB.s > 1.01);
+}
+function lbAnimate(targets, opts, done) {
+  lbCaf(LB.raf); LB.raf = 0;
+  const keys = Object.keys(targets);
+  if (reducedMotion()) { keys.forEach(k => { LB[k] = targets[k]; LB.v[k] = 0; }); lbPaint(); if (done) done(); return; }
+  const w = 2 * Math.PI / ((opts && opts.response) || 0.38), t0 = lbNow();
+  const tr = keys.map(k => ({ k, T: targets[k], x0: LB[k] - targets[k], v0: LB.v[k] || 0, eps: (k === "s" || k === "fade") ? 0.001 : 0.35 }));
+  const step = () => {
+    const t = (lbNow() - t0) / 1000; let moving = false;
+    tr.forEach(a => {
+      const B = a.v0 + w * a.x0, e = Math.exp(-w * t);
+      const x = (a.x0 + B * t) * e, v = (a.v0 - w * B * t) * e;
+      LB[a.k] = a.T + x; LB.v[a.k] = v;
+      if (Math.abs(x) > a.eps || Math.abs(v) > a.eps * 40) moving = true;
+    });
+    if (!moving) tr.forEach(a => { LB[a.k] = a.T; LB.v[a.k] = 0; });
+    lbPaint();
+    if (moving && LB.el) LB.raf = lbRaf(step); else { LB.raf = 0; if (done) done(); }
+  };
+  LB.raf = lbRaf(step);
+}
+function lbSlideHtml(k) {
+  const { photos, i } = lightbox, j = i + k;
+  if (j < 0 || j >= photos.length) return "";
+  return `<div class="lb-slide" data-k="${k}" style="left:${k * 100}%"><span class="lb-spin"></span>
+    <img src="${esc(photos[j])}" alt="第 ${j + 1} 张发票" draggable="false"
+      onload="this.parentNode.classList.add('ok')" onerror="this.parentNode.classList.add('bad')">
+    <span class="lb-fail">图片加载失败</span></div>`;
+}
+function lbChrome() {
+  const el = LB.el; if (!el || !lightbox) return;
+  const { photos, i } = lightbox;
+  el.querySelector(".lb-count").textContent = photos.length > 1 ? `${i + 1} / ${photos.length}` : "";
+  // 保存按钮只对本系统的发票地址开放
+  const save = el.querySelector(".lb-save"), safe = /^(\/api\/files\/|blob:)/.test(photos[i]);
+  save.hidden = !safe;
+  if (safe) { save.href = photos[i]; save.setAttribute("download", "发票" + (i + 1) + "." + ((/\.([a-z0-9]{2,4})(\?|$)/i.exec(photos[i]) || [])[1] || "jpg")); }
+  else save.removeAttribute("href");
+  el.querySelector(".lb-nav.prev").hidden = i <= 0;
+  el.querySelector(".lb-nav.next").hidden = i >= photos.length - 1;
+}
+function lbRenderSlides() {
+  LB.el.querySelector(".lb-track").innerHTML = lbSlideHtml(-1) + lbSlideHtml(0) + lbSlideHtml(1);
+  // 缓存里的图可能先触发 onload
+  LB.el.querySelectorAll(".lb-slide img").forEach(im => { if (im.complete && im.naturalWidth) im.parentNode.classList.add("ok"); });
+  LB.s = 1; LB.tx = LB.ty = LB.trackX = LB.dy = 0; LB.v = {};
+  lbChrome(); lbPaint();
+}
+// 翻页后挪 DOM 而不是重画，相邻图已加载不会闪
+function lbShift(dir) {
+  const track = LB.el.querySelector(".lb-track");
+  lightbox.i += dir;
+  const gone = track.querySelector(`.lb-slide[data-k="${-dir}"]`); if (gone) gone.remove();
+  const cur = track.querySelector('.lb-slide[data-k="0"]'); if (cur) { cur.dataset.k = -dir; cur.style.left = (-dir * 100) + "%"; const im = cur.querySelector("img"); if (im) im.style.transform = ""; }
+  const nxt = track.querySelector(`.lb-slide[data-k="${dir}"]`); if (nxt) { nxt.dataset.k = 0; nxt.style.left = "0%"; }
+  const html = lbSlideHtml(dir);
+  if (html) track.insertAdjacentHTML(dir > 0 ? "beforeend" : "afterbegin", html);
+  LB.s = 1; LB.tx = LB.ty = LB.trackX = LB.dy = 0; LB.v = {};
+  lbChrome(); lbPaint();
+}
+function lbGo(dir) {
+  if (!lightbox) return;
+  const j = lightbox.i + dir;
+  if (j < 0 || j >= lightbox.photos.length) {  // 到头了弹一下
+    LB.v.trackX = -dir * 900; lbAnimate({ trackX: 0 }, { response: 0.3 });
+    return;
+  }
+  if (!LB.el.clientWidth || reducedMotion()) return lbShift(dir);
+  const { w } = lbSize();
+  lbAnimate({ trackX: -dir * w }, { response: 0.32 }, () => lbShift(dir));
+}
+// 以屏幕某点为中心缩放
+function lbZoomAt(px, py, s1, animate) {
+  const { w, h } = lbSize();
+  const cx = w / 2, cy = h / 2;
+  const ix = (px - cx - LB.tx) / LB.s, iy = (py - cy - LB.ty) / LB.s;
+  const b = lbBounds(s1);
+  const tx = s1 <= 1 ? 0 : clampN(px - cx - s1 * ix, -b.x, b.x), ty = s1 <= 1 ? 0 : clampN(py - cy - s1 * iy, -b.y, b.y);
+  if (animate) lbAnimate({ s: s1, tx, ty }, { response: 0.34 });
+  else { LB.s = s1; LB.tx = tx; LB.ty = ty; lbPaint(); }
+}
+function lbSettle() {  // 松手后缩放拉回 1~5 倍、位置拉回边界
+  const s = clampN(LB.s, 1, 5), b = lbBounds(s);
+  lbAnimate({ s, tx: s <= 1 ? 0 : clampN(LB.tx, -b.x, b.x), ty: s <= 1 ? 0 : clampN(LB.ty, -b.y, b.y) }, { response: 0.36 });
+}
+function lbVelocity(samples) {  // 最近 100ms 的松手速度，px/s
+  const now = lbNow(), rec = samples.filter(p => now - p.t < 100);
+  if (rec.length < 2) return { vx: 0, vy: 0 };
+  const a = rec[0], b = rec[rec.length - 1], dt = Math.max(1, b.t - a.t) / 1000;
+  return { vx: (b.x - a.x) / dt, vy: (b.y - a.y) / dt };
+}
+function lbBindGestures(el) {
+  const pts = new Map();
+  let g = null, lastTap = null, tapTimer = 0;
+  const mid = () => { const a = [...pts.values()]; return { x: (a[0].x + a[1].x) / 2, y: (a[0].y + a[1].y) / 2, d: Math.hypot(a[0].x - a[1].x, a[0].y - a[1].y) || 1 }; };
+  const startPinch = () => {
+    const m = mid(), { w, h } = lbSize();
+    g = { type: "pinch", s0: LB.s, d0: m.d, ix: (m.x - w / 2 - LB.tx) / LB.s, iy: (m.y - h / 2 - LB.ty) / LB.s };
+    if (LB.trackX || LB.dy) lbAnimate({ trackX: 0, dy: 0 }, { response: 0.3 });
+  };
+  const startOne = (p, pending) => { g = { type: pending ? "pending" : "pan", x0: p.x, y0: p.y, tx0: LB.tx, ty0: LB.ty, track0: LB.trackX, dy0: LB.dy, t0: lbNow(), samples: [{ x: p.x, y: p.y, t: lbNow() }] }; };
+  el.addEventListener("pointerdown", e => {
+    if (e.target.closest("button, a") || (e.pointerType === "mouse" && e.button !== 0)) return;
+    try { el.setPointerCapture(e.pointerId); } catch (err) { }
+    pts.set(e.pointerId, { x: e.clientX, y: e.clientY, type: e.pointerType });
+    lbCaf(LB.raf); LB.raf = 0;  // 按下即接住正在进行的动画
+    clearTimeout(tapTimer);  // 新的按下取消待定的单击关闭
+    if (pts.size === 2) startPinch();
+    else if (pts.size === 1) startOne({ x: e.clientX, y: e.clientY }, true);
+  });
+  el.addEventListener("pointermove", e => {
+    if (!pts.has(e.pointerId) || !g) return;
+    pts.set(e.pointerId, { x: e.clientX, y: e.clientY, type: e.pointerType });
+    const { w, h } = lbSize();
+    if (g.type === "pinch") {
+      if (pts.size < 2) return;
+      const m = mid();
+      let s = g.s0 * m.d / g.d0;
+      if (s > 5) s = 5 + (s - 5) * 0.25; else if (s < 1) s = Math.max(0.5, 1 - (1 - s) * 0.5);
+      LB.s = s; LB.tx = m.x - w / 2 - s * g.ix; LB.ty = m.y - h / 2 - s * g.iy;
+      lbPaint(); return;
+    }
+    const dx = e.clientX - g.x0, dy = e.clientY - g.y0;
+    g.samples.push({ x: e.clientX, y: e.clientY, t: lbNow() }); if (g.samples.length > 8) g.samples.shift();
+    if (g.type === "pending") {
+      if (Math.hypot(dx, dy) < 8) return;
+      g.type = LB.s > 1.01 ? "pan" : Math.abs(dx) > Math.abs(dy) ? "swipe" : "dismiss";
+      if (g.type === "dismiss" && e.pointerType === "mouse") g.type = "swipe";
+    }
+    if (g.type === "pan") {
+      const b = lbBounds(LB.s);
+      LB.tx = rubberClamp(g.tx0 + dx, b.x, w); LB.ty = rubberClamp(g.ty0 + dy, b.y, h);
+    } else if (g.type === "swipe") {
+      const n = lightbox.photos.length, i = lightbox.i;
+      let x = g.track0 + dx;
+      if ((x > 0 && i === 0) || (x < 0 && i === n - 1)) x = rubber(x, w);
+      LB.trackX = x;
+    } else if (g.type === "dismiss") LB.dy = g.dy0 + dy;
+    lbPaint();
+  });
+  const end = e => {
+    if (!pts.has(e.pointerId)) return;
+    const wasType = pts.get(e.pointerId).type;
+    pts.delete(e.pointerId);
+    if (!g) return;
+    const cancelled = e.type === "pointercancel";
+    if (g.type === "pinch") {
+      if (pts.size === 1) { startOne([...pts.values()][0], false); return; }  // 松开一指，剩下那指接着拖
+      if (!pts.size) { g = null; lbSettle(); }
+      return;
+    }
+    if (pts.size) return;
+    const { w } = lbSize();
+    const v = lbVelocity(g.samples);
+    const type = g.type; g = null;
+    if (type === "pending") { if (!cancelled) lbTap(e.clientX, e.clientY, wasType, e.target); return; }
+    if (type === "swipe") {
+      const land = LB.trackX + lbProject(v.vx, 0.99);
+      const n = lightbox.photos.length, i = lightbox.i;
+      const dir = cancelled ? 0 : land < -w / 2 && i < n - 1 ? 1 : land > w / 2 && i > 0 ? -1 : 0;
+      LB.v.trackX = v.vx;
+      lbAnimate({ trackX: -dir * w }, { response: 0.32 }, () => { if (dir) lbShift(dir); });
+    } else if (type === "dismiss") {
+      const flick = Math.abs(v.vy) > 650 && Math.sign(v.vy) === Math.sign(LB.dy);
+      if (!cancelled && (Math.abs(LB.dy) > 120 || flick)) A.closeLightbox(Math.sign(LB.dy || v.vy) || 1, v.vy);
+      else { LB.v.dy = v.vy; lbAnimate({ dy: 0 }, { response: 0.3 }); }
+    } else if (type === "pan") {
+      const b = lbBounds(LB.s);
+      LB.v.tx = v.vx; LB.v.ty = v.vy;
+      lbAnimate({ tx: clampN(LB.tx + lbProject(v.vx), -b.x, b.x), ty: clampN(LB.ty + lbProject(v.vy), -b.y, b.y), s: clampN(LB.s, 1, 5) }, { response: 0.5 });
+    }
+  };
+  el.addEventListener("pointerup", end);
+  el.addEventListener("pointercancel", end);
+  // 触屏自己判断双击(鼠标用 dblclick)
+  function lbTap(x, y, ptype, target) {
+    const now = lbNow();
+    if (ptype !== "mouse" && lastTap && now - lastTap.t < 280 && Math.hypot(x - lastTap.x, y - lastTap.y) < 40) {
+      clearTimeout(tapTimer); lastTap = null;
+      lbZoomAt(x, y, LB.s > 1.01 ? 1 : 2.5, true);
+      return;
+    }
+    lastTap = { t: now, x, y };
+    clearTimeout(tapTimer);
+    if (ptype === "mouse") { if (!target.closest("img")) A.closeLightbox(); return; }
+    tapTimer = setTimeout(() => { lastTap = null; if (lightbox) A.closeLightbox(); }, 280);
+  }
+  el.addEventListener("dblclick", e => { if (e.target.closest("img")) lbZoomAt(e.clientX, e.clientY, LB.s > 1.01 ? 1 : 2.5, true); });
+  el.addEventListener("wheel", e => {
+    e.preventDefault();
+    const f = Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.0015));  // ctrlKey = 触控板捏合
+    lbZoomAt(e.clientX, e.clientY, clampN(LB.s * f, 1, 5), false);
+  }, { passive: false });
+}
+function lbKey(e) {
+  if (!lightbox) return;
+  if (e.key === "Escape") A.closeLightbox();
+  else if (e.key === "ArrowLeft") lbGo(-1);
+  else if (e.key === "ArrowRight") lbGo(1);
+}
+// 从缩略图位置放大出来
+function lbOpenFrom(rect) {
+  const img = lbCurImg();
+  const run = () => {
+    if (!LB.el || !rect || !img || !img.offsetWidth || reducedMotion()) { LB.fade = 1; lbPaint(); return; }
+    const { w, h } = lbSize();
+    LB.s = Math.max(0.05, Math.min(rect.width / img.offsetWidth, rect.height / img.offsetHeight));
+    LB.tx = rect.left + rect.width / 2 - w / 2; LB.ty = rect.top + rect.height / 2 - h / 2; LB.fade = 0;
+    lbPaint();
+    lbAnimate({ s: 1, tx: 0, ty: 0, fade: 1 }, { response: 0.36 });
+  };
+  LB.fade = 0; lbPaint();
+  if (img && img.complete && img.naturalWidth) run();
+  else if (img) { img.addEventListener("load", run, { once: true }); img.addEventListener("error", run, { once: true }); setTimeout(() => { if (LB.fade === 0) run(); }, 400); }
+  else run();
+}
+function openLightbox(photos, i, fromRect) {
+  if (!photos || !photos.length) return;
+  lightbox = { photos, i: clampN(i || 0, 0, photos.length - 1) };
+  let el = document.getElementById("lightbox");
+  if (!el) {
+    el = document.createElement("div");
+    el.id = "lightbox"; el.className = "lightbox";
+    el.setAttribute("role", "dialog"); el.setAttribute("aria-modal", "true"); el.setAttribute("aria-label", "查看发票");
+    el.innerHTML = `<div class="lb-track"></div>
+      <div class="lb-bar"><span class="lb-count num"></span><span class="lb-acts">
+        <a class="lb-btn lb-save" aria-label="保存图片" title="保存图片">${icon("download")}</a>
+        <button type="button" class="lb-btn lb-close" aria-label="关闭" onclick="A.closeLightbox()">✕</button></span></div>
+      <button type="button" class="lb-nav prev" aria-label="上一张" onclick="A.lbStep(-1)">‹</button>
+      <button type="button" class="lb-nav next" aria-label="下一张" onclick="A.lbStep(1)">›</button>`;
+    document.body.appendChild(el);
+    LB.el = el;
+    lbBindGestures(el);
+    document.addEventListener("keydown", lbKey);
+    document.documentElement.classList.add("lb-open");
+    // 压一条历史，安卓返回键先关查看器
+    try { history.pushState({ lb: 1 }, ""); LB.pushed = true; } catch (e) { LB.pushed = false; }
+  }
+  LB.el = el; LB.fade = 1;
+  lbRenderSlides();
+  if (fromRect) lbOpenFrom(fromRect);
+  const closeBtn = el.querySelector(".lb-close"); if (closeBtn && closeBtn.focus) closeBtn.focus({ preventScroll: true });
+}
+// 关闭：立刻摘掉 id，画面再淡出或顺着下拉方向滑走
+function closeLightboxNow(dir, vy, fromPop) {
+  const el = LB.el || document.getElementById("lightbox");
+  lightbox = null;
+  document.removeEventListener("keydown", lbKey);
+  document.documentElement.classList.remove("lb-open");
+  if (LB.pushed && !fromPop) { LB.pushed = false; LB.ignorePop = true; try { history.back(); } catch (e) { LB.ignorePop = false; } }
+  LB.pushed = false;
+  if (!el) return;
+  el.id = ""; el.classList.add("lb-closing"); el.style.pointerEvents = "none";
+  LB.el = el;
+  const finish = () => { el.remove(); if (LB.el === el) LB.el = null; };
+  if (reducedMotion() || !dir) { el.style.opacity = "0"; setTimeout(finish, 160); return; }
+  LB.v.dy = vy || dir * 1200;
+  lbAnimate({ dy: dir * lbSize().h, fade: 0 }, { response: 0.3 }, finish);
+  setTimeout(finish, 600);
+}
+// 返回键：查看器自己压的那条历史由它消化，返回 true 表示不用再往下处理（页面返回栈不动）
+function lbHandlePop() {
+  if (LB.ignorePop) { LB.ignorePop = false; return true; }
+  if (lightbox) { LB.pushed = false; closeLightboxNow(0, 0, true); return true; }
+  return false;
 }
 
 /* ================= 弹窗 ================= */
@@ -328,7 +721,7 @@ function setRoute(v, id) {
   if ((v === "stats" || v === "approve") && !state.canView) v = "home";
   route = { v, id: id || null };
   if (v === "claim" && (!state.claim || state.claim.id !== id)) state.claim = null;
-  lightbox = null; renderLightbox();
+  if (lightbox) closeLightboxNow(0, 0, false);
   render(); window.scrollTo(0, 0);
   loadView(v).then(render).catch(e => { render(); toast(errMsg(e, "加载失败")); });
 }
@@ -342,10 +735,10 @@ function popRoute() {
   setRoute(prev.v, prev.id);
 }
 window.addEventListener("popstate", () => {
-  if (!me()) return;
-  // 开着大图/弹窗时按返回键：只关掉它，不离开当前页
-  if (lightbox || modalState) {
-    lightbox = null; renderLightbox(); closeModal();
+  if (lbHandlePop() || !me()) return;
+  // 开着弹窗时按返回键：只关掉它，不离开当前页
+  if (modalState) {
+    closeModal();
     if (TOP_VIEWS.indexOf(route.v) < 0) try { history.pushState({ bx: backStack.length }, ""); } catch (e) { }
     return;
   }
@@ -445,17 +838,6 @@ function sidebarHtml() {
   </nav>`;
 }
 function afterRender() {
-  const zone = $("f-drop");
-  if (zone) {
-    // 电脑上可以把发票图片/PDF 直接拖进来，或者截图后 Ctrl+V 粘贴
-    zone.ondragover = e => { e.preventDefault(); zone.classList.add("drag"); };
-    zone.ondragleave = () => zone.classList.remove("drag");
-    zone.ondrop = e => { e.preventDefault(); zone.classList.remove("drag"); A.addFileList(Array.prototype.slice.call(e.dataTransfer.files || [])); };
-  }
-  document.onpaste = route.v === "form" ? (e => {
-    const files = Array.prototype.slice.call((e.clipboardData && e.clipboardData.files) || []);
-    if (files.length) { e.preventDefault(); A.addFileList(files); }
-  }) : null;
   const f = state.form;
   if (route.v === "form" && f && !f.focused && $("f-amount") && !isMobileDevice() && !f.id) { f.focused = true; $("f-amount").focus(); }
 }
@@ -553,26 +935,12 @@ function vHome() {
 /* ================= 记一笔 / 修改 ================= */
 // 审批人由管理员任命，全公司一个，提交时不用选
 function newForm() {
-  return { id: null, category: "", amount: "", spentOn: todayStr(), reason: "", keep: [], added: [] };
-}
-function formFiles() {
-  const f = state.form;
-  return f.keep.map(x => ({ url: x.url, type: x.type, name: x.name })).concat(f.added.map(x => ({ url: x.url, type: x.type, name: x.name })));
-}
-function formPhotosInner() {
-  const f = state.form;
-  const mobile = isMobileDevice();
-  const removeFor = i => i < f.keep.length ? `A.removeFile('keep',${i})` : `A.removeFile('add',${i - f.keep.length})`;
-  // 拍照和相册拆成两个入口：部分手机（尤其华为）在 <input multiple> 上会藏掉「拍照」（跟单系统踩过的坑）
-  return thumbsHtml(formFiles(), removeFor) +
-    (mobile ? `<label class="ph-add"><input type="file" accept="image/*" capture="environment" style="display:none" onchange="A.addFiles(this)">${icon("camera")}<span>拍照</span></label>` : "") +
-    `<label class="ph-add"><input type="file" accept="image/*" multiple style="display:none" onchange="A.addFiles(this)">${icon("image")}<span>${mobile ? "相册" : "选图片"}</span></label>` +
-    `<label class="ph-add"><input type="file" accept="application/pdf,.pdf" multiple style="display:none" onchange="A.addFiles(this)">${icon("file")}<span>PDF</span></label>`;
+  return { id: null, category: "", amount: "", spentOn: todayStr(), reason: "", files: [] };
 }
 function vForm() {
   const f = state.form;
   if (!f) return loadingHtml();
-  const n = f.keep.length + f.added.length;
+  const n = f.files.length + photoPending.length;
   return `<div class="form-wrap">
     <section class="card amount-card">
       <label class="amount-label" for="f-amount">金额（元）</label>
@@ -586,10 +954,9 @@ function vForm() {
       <label class="field"><span>事由 / 描述</span>
         <textarea class="in" id="f-reason" rows="2" maxlength="500" placeholder="例如：去惠锦一厂送货；刀子 3 把、机油 1 桶">${esc(f.reason)}</textarea></label>
     </div></section>
-    <section class="group"><div class="group-title">发票 / 凭证<span class="right" id="f-count">${n ? n + " 个文件" : "张数不限"}</span></div>
-      <div class="card card-pad drop-zone" id="f-drop">
-        <div class="photos-grid" id="f-photos">${formPhotosInner()}</div>
-        <div class="hint">${isMobileDevice() ? "点缩略图可以放大查看" : "可以把图片 / PDF 直接拖进来，或截图后 Ctrl+V 粘贴；点缩略图放大查看"}</div>
+    <section class="group"><div class="group-title">发票 / 凭证<span class="right" id="f-count">${n ? n + " 张" : "张数不限"}</span></div>
+      <div class="card card-pad drop-zone" data-drop>
+        <div class="photos-grid" id="f-photos">${pickerInner()}</div>
       </div></section>
     <div class="submit-bar"><div class="submit-bar-in">
       <button class="btn" id="f-submit" onclick="A.submitForm()">${submitLabel()}</button>
@@ -601,47 +968,12 @@ function submitLabel() {
   const ok = f && /^\d+(\.\d{1,2})?$/.test(f.amount) && Number(f.amount) > 0;
   return (f && f.id ? "保存并重新提交" : "提交报销") + (ok ? " · " + money(Math.round(Number(f.amount) * 100)) : "");
 }
+// 离开表单时丢掉没传完的上传和本地预览（已传上去没提交的，服务端一天后自己清）
 function dropForm() {
+  resetPhotoPending();
   const f = state.form;
-  if (f) f.added.forEach(x => { try { URL.revokeObjectURL(x.url); } catch (e) { } });
+  if (f) f.files.forEach(x => { if (x.local) URL.revokeObjectURL(x.url); });
   state.form = null;
-}
-// 手机拍的发票动辄 3~8MB：长边压到 2000px、JPEG 85% 质量，文字依然清晰，上传快、服务器也省空间。
-// 压不小（或者浏览器解不开，比如电脑上的 HEIC）就原样上传。
-function loadImg(blob) {
-  return new Promise((res, rej) => {
-    const url = URL.createObjectURL(blob);
-    const img = new Image();
-    img.onload = () => { URL.revokeObjectURL(url); res(img); };
-    img.onerror = () => { URL.revokeObjectURL(url); rej(new Error("decode")); };
-    img.src = url;
-  });
-}
-async function prepareFile(file) {
-  let type = file.type || "";
-  if (!type && /\.(heic|heif)$/i.test(file.name || "")) type = "image/heic";
-  if (!type && /\.pdf$/i.test(file.name || "")) type = "application/pdf";
-  const name = file.name || ("发票_" + Date.now() + ".jpg");
-  const plain = { blob: type === file.type ? file : new Blob([file], { type }), name, type };
-  if (!/^image\/(jpeg|png|webp)$/.test(type) || file.size < 500 * 1024) return plain;
-  try {
-    const img = await loadImg(file);
-    const s = Math.min(1, 2000 / Math.max(img.naturalWidth, img.naturalHeight));
-    const w = Math.round(img.naturalWidth * s), h = Math.round(img.naturalHeight * s);
-    const cv = document.createElement("canvas"); cv.width = w; cv.height = h;
-    const ctx = cv.getContext("2d");
-    ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, w, h);      // PNG 透明底转 JPEG 不能变黑
-    ctx.drawImage(img, 0, 0, w, h);
-    const blob = await new Promise(r => cv.toBlob(r, "image/jpeg", 0.85));
-    if (!blob || blob.size >= file.size) return plain;
-    return { blob, name: name.replace(/\.[^.]+$/, "") + ".jpg", type: "image/jpeg" };
-  } catch (e) { return plain; }
-}
-function refreshPhotos() {
-  const f = state.form; if (!f) return;
-  const el = $("f-photos"); if (el) el.innerHTML = formPhotosInner();
-  const n = f.keep.length + f.added.length;
-  const c = $("f-count"); if (c) c.textContent = n ? n + " 个文件" : "张数不限";
 }
 
 /* ================= 报销详情 ================= */
@@ -674,7 +1006,7 @@ function vClaim() {
       ${c.status === "settled" ? `<div class="note info">已报销${c.settledAt ? "（" + fmtStamp(c.settledAt) + "）" : ""}</div>` : ""}
     </section>
     <section class="group"><div class="group-title">发票 / 凭证<span class="right">${c.files.length} 个文件</span></div>
-      <div class="card card-pad">${c.files.length ? `<div class="photos-grid lg">${thumbsHtml(c.files)}</div>` : `<span class="muted">没有附发票</span>`}</div></section>
+      <div class="card card-pad">${c.files.length ? `<div class="photos-grid lg">${photoThumbs(c.files)}</div>` : `<span class="muted">没有附发票</span>`}</div></section>
     <section class="group"><div class="card">
       ${kv("报销人", esc(c.userName))}${kv("审批人", c.approverName ? esc(c.approverName) : esc("等待" + approverName() + "审批"))}${kv("发生日期", fmtDateFull(c.spentOn))}
       ${kv("提交时间", fmtStamp(c.createdAt))}${c.decidedAt ? kv(c.status === "rejected" ? "驳回时间" : "审批时间", fmtStamp(c.decidedAt)) : ""}
@@ -697,7 +1029,7 @@ function apCardHtml(c) {
     <div class="ap-body" onclick="A.openClaim('${c.id}')">
       <div class="ap-meta"><span class="cat-pill" style="${catStyle(c.category)}">${icon(catOf(c.category).ic)}${esc(c.category)}</span><span class="ap-date">${fmtDate(c.spentOn)}</span></div>
       ${c.reason ? `<div class="ap-reason">${esc(c.reason)}</div>` : ""}</div>
-    ${c.files.length ? `<div class="photos-grid sm">${thumbsHtml(c.files)}</div>` : `<div class="ap-nofile">未附发票</div>`}
+    ${c.files.length ? `<div class="photos-grid sm">${photoThumbs(c.files)}</div>` : `<div class="ap-nofile">未附发票</div>`}
     ${acts}
   </article>`;
 }
@@ -726,7 +1058,7 @@ function personHtml(p) {
       <td class="reason" onclick="A.openClaim('${c.id}')">${esc(c.reason || "—")}</td>
       <td>${esc(c.approverName)}</td>
       <td class="r">${money(c.amount)}</td>
-      <td>${c.files.length ? `<div class="photos-grid xs">${thumbsHtml(c.files)}</div>` : `<span class="muted">—</span>`}</td></tr>`).join("");
+      <td>${c.files.length ? `<div class="photos-grid xs">${photoThumbs(c.files)}</div>` : `<span class="muted">—</span>`}</td></tr>`).join("");
   return `<div class="person ${open ? "open" : ""}">
     <button class="person-row" data-uid="${esc(p.userId)}" onclick="A.togglePerson(this.getAttribute('data-uid'))" aria-expanded="${open}">
       <span class="avatar sm">${esc(initials(p.userName))}</span>
@@ -775,7 +1107,7 @@ function settlementsHtml() {
     <div class="row-main"><div class="row-label">${esc(x.payees)}</div>
       <div class="row-sub">${fmtStamp(x.createdAt)} · ${x.count} 笔 · ${esc(x.by)} 确认${x.kept ? ` · 还保留着 ${x.kept} 笔记录` : ""}</div></div>
     <div class="row-value num">${money(x.amount)}</div>
-    ${x.kept && state.canAct ? `<button class="act-btn danger" onclick="A.purgeSettlement('${x.id}')">删除记录</button>` : ""}</div>`).join("")}</div></section>`;
+    ${state.canAct ? `<button class="icon-btn row-del" aria-label="删除这条结清记录" onclick="A.deleteSettlement('${x.id}')">${icon("trash")}</button>` : ""}</div>`).join("")}</div></section>`;
 }
 function fileNameFromDisposition(h) {
   const m = /filename\*=UTF-8''([^;]+)/i.exec(h || "");
@@ -857,7 +1189,7 @@ function vStaffList() {
       <div class="row-main"><div class="row-label">${esc(u.name)}</div>
         <div class="row-sub">${esc(u.roleLabel || "")} · ${esc(u.phone)}</div></div>
     </button>
-    <button class="icon-btn" onclick="A.removeStaff('${u.id}')" aria-label="删除 ${esc(u.name)}">${icon("trash")}</button>
+    <button class="icon-btn row-del" onclick="A.removeStaff('${u.id}')" aria-label="删除 ${esc(u.name)}">${icon("trash")}</button>
   </div>`).join("")}</div>`;
 }
 
@@ -942,7 +1274,7 @@ const A = {
     state.counts = { toApprove: 0, unread: 0 }; state.canView = false; state.canAct = false; state.approver = null; state.lastExport = null;
     lsSet(TOKEN_KEY, null);
     backStack = []; route = { v: "home", id: null };
-    closeModal(); lightbox = null; renderLightbox();
+    closeModal(); if (lightbox) closeLightboxNow(0, 0, false);
     render();
   },
 
@@ -980,7 +1312,7 @@ const A = {
     dropForm();
     state.form = {
       id: c.id, category: c.category, amount: (c.amount / 100).toFixed(2).replace(/\.00$/, ""),
-      spentOn: c.spentOn, reason: c.reason, keep: c.files.slice(), added: []
+      spentOn: c.spentOn, reason: c.reason, files: c.files.map(x => ({ id: x.id, name: x.name, type: x.type, url: x.url }))
     };
     go("form", c.id);
   },
@@ -1012,29 +1344,43 @@ const A = {
     if (state.form && id === "f-date") state.form.spentOn = el.value;
   },
   openDate(el) { try { if (el.showPicker) el.showPicker(); } catch (e) { } },
-  async addFiles(input) {
+  /* ---- 发票：选完就逐张上传 ---- */
+  addDraftPhotos(input) {
     const files = Array.prototype.slice.call(input.files || []);
     input.value = "";
-    await A.addFileList(files);
+    A.queuePhotos(files);
   },
-  async addFileList(files) {
+  queuePhotos(files) {
     const f = state.form; if (!f || !files.length) return;
-    const ok = files.filter(x => OK_TYPES.test(x.type || "") || /\.(heic|heif|pdf)$/i.test(x.name || ""));
-    if (ok.length < files.length) toast("只支持图片和 PDF，其他文件已跳过");
-    if (ok.length > 2) toast(`正在处理 ${ok.length} 个文件…`, true);
-    for (const file of ok) {
-      const out = await prepareFile(file);
-      if (state.form !== f) return;     // 处理途中离开了表单
-      f.added.push({ blob: out.blob, name: out.name, type: out.type, url: URL.createObjectURL(out.blob) });
-      refreshPhotos();
-    }
-    if (ok.length > 2) toast(`已添加 ${ok.length} 个文件`);
+    const ok = files.filter(looksLikeImage);
+    const room = Math.max(0, MAX_FILES - f.files.length - photoPending.length);
+    if (ok.length < files.length) toast("只支持图片，其他文件已跳过");
+    else if (ok.length > room) toast(`一张报销单最多 ${MAX_FILES} 张，多出的 ${ok.length - room} 张没有添加`);
+    ok.slice(0, room).forEach(file => {
+      const it = { id: ++photoSeq, status: "wait", pct: 0, file, name: file.name || "" };
+      photoPending.push(it); processPhoto(it);
+    });
+    repaintPicker();
   },
-  removeFile(kind, i) {
+  retryPhoto(id) {
+    const it = photoPending.find(x => x.id === id);
+    if (!it || it.status !== "err") return;
+    it.status = "wait"; it.err = ""; processPhoto(it);
+  },
+  cancelPhoto(id) {
+    const k = photoPending.findIndex(x => x.id === id);
+    if (k < 0) return;
+    const it = photoPending[k]; it.removed = true;
+    if (it.xhr) it.xhr.abort();
+    if (it.preview) URL.revokeObjectURL(it.preview);
+    photoPending.splice(k, 1);
+    flushPending();  // 前面卡住的删掉后，后面传完的可以落位
+  },
+  removeDraftPhoto(i) {
     const f = state.form; if (!f) return;
-    if (kind === "keep") f.keep.splice(i, 1);
-    else { const x = f.added.splice(i, 1)[0]; if (x) try { URL.revokeObjectURL(x.url); } catch (e) { } }
-    refreshPhotos();
+    const x = f.files.splice(i, 1)[0];
+    if (x && x.local) URL.revokeObjectURL(x.url);
+    repaintPicker();
   },
   async submitForm() {
     const f = state.form;
@@ -1044,19 +1390,13 @@ const A = {
     if (!/^\d+(\.\d{1,2})?$/.test(f.amount) || Number(f.amount) <= 0) { toast("请填写金额"); if (amountEl) amountEl.focus(); return; }
     if (!f.category) return toast("请选择类别");
     if (!f.spentOn) return toast("请选择日期");
-    const fd = new FormData();
-    fd.append("category", f.category);
-    fd.append("amount", f.amount);
-    fd.append("spentOn", f.spentOn);
-    fd.append("reason", f.reason || "");
-    if (f.id) fd.append("keepFiles", JSON.stringify(f.keep.map(x => x.id)));
-    f.added.forEach(x => fd.append("files", x.blob, x.name));
+    const busy = photosBusyMsg(); if (busy) return toast(busy);
     const btn = $("f-submit");
     f.submitting = true;
-    if (btn) { btn.disabled = true; btn.textContent = f.added.length ? "上传中 0%" : "提交中…"; }
+    if (btn) { btn.disabled = true; btn.textContent = "提交中…"; }
     try {
-      const r = await apiUpload(f.id ? "PUT" : "POST", f.id ? "/claims/" + f.id : "/claims", fd,
-        p => { if (btn) btn.textContent = p >= 1 ? "保存中…" : `上传中 ${Math.round(p * 100)}%`; });
+      const body = { category: f.category, amount: f.amount, spentOn: f.spentOn, reason: f.reason || "", files: f.files.map(x => x.id) };
+      const r = await api(f.id ? "PUT" : "POST", f.id ? "/claims/" + f.id : "/claims", body);
       toast(r.claim.status === "approved" ? "已记录（直接通过）" : `已提交，等待${approverName()}审批`);
       if (f.id) state.claim = r.claim;
       goBack();
@@ -1105,52 +1445,39 @@ const A = {
       }
     });
   },
-  /* ---- 新增员工（管理员 + 审批人） ---- */
+  /* ---- 新增 / 编辑员工（管理员 + 审批人），两个弹窗共用一套表单 ---- */
   async addStaff() {
     let d;
     try { d = await api("GET", "/staff"); }
     catch (e) { toast(errMsg(e, "打不开")); return; }
-    const roleOpt = (k, label) => `<option value="${esc(k)}">${esc(label)}</option>`;
-    const roleOpts = [roleOpt("admin", "管理员")].concat(d.roles.map(r => roleOpt(r.k, r.label))).join("");
-    modal({
-      title: "新增员工", okText: "保存",
-      html: `<div class="m-body">填手机号、岗位，保存后立刻能登录，初始密码是 123456（员工自己登录后可以在「我的」里改）。</div>
-        <div class="card">
-          <label class="field"><span>姓名</span><input class="in" id="st-name" maxlength="40" autocomplete="off"></label>
-          <label class="field"><span>手机号</span><input class="in" id="st-phone" type="tel" inputmode="numeric" maxlength="11" autocomplete="off"></label>
-          <label class="field"><span>岗位</span><select class="in" id="st-role">${roleOpts}</select></label>
-        </div>`,
-      onOk: async () => {
-        const val = (id) => { const el = $(id); return el ? el.value.trim() : ""; };
-        const body = { name: val("st-name"), phone: val("st-phone"), role: val("st-role") };
-        const r = await api("POST", "/staff", body);
-        toast(`已添加 ${r.user.name}（${r.user.roleLabel}），初始密码 123456`);
-        if (route.v === "staffList") { state.staffList = await api("GET", "/staff"); render(); }
-      }
-    });
+    A.staffModal(null, d.roles);
   },
-  /* ---- 编辑员工（管理员 + 审批人） ---- */
   editStaff(id) {
     const d = state.staffList;
     const u = d && d.list.find((x) => x.id === id);
     if (!u) { toast("没找到这个员工"); return; }
-    const roleOpt = (k, label) => `<option value="${esc(k)}"${k === u.role ? " selected" : ""}>${esc(label)}</option>`;
-    const roleOpts = [roleOpt("admin", "管理员")].concat(d.roles.map(r => roleOpt(r.k, r.label))).join("");
+    A.staffModal(u, d.roles);
+  },
+  // u 为空是新增：初始密码固定 123456；编辑时多一个「新密码」，留空不改
+  staffModal(u, roles) {
+    const roleOpt = (k, label) => `<option value="${esc(k)}"${u && k === u.role ? " selected" : ""}>${esc(label)}</option>`;
+    const roleOpts = [roleOpt("admin", "管理员")].concat(roles.map(r => roleOpt(r.k, r.label))).join("");
     modal({
-      title: "编辑员工", okText: "保存",
-      html: `<div class="card">
-          <label class="field"><span>姓名</span><input class="in" id="st-name" maxlength="40" value="${esc(u.name)}"></label>
-          <label class="field"><span>手机号</span><input class="in" id="st-phone" type="tel" inputmode="numeric" maxlength="11" value="${esc(u.phone)}"></label>
-          <label class="field"><span>新密码</span><input class="in" id="st-pw" type="password" maxlength="64" autocomplete="new-password" placeholder="不改就留空"></label>
+      title: u ? "编辑员工" : "新增员工", okText: "保存",
+      html: `${u ? "" : `<div class="m-body">填手机号、岗位，保存后立刻能登录，初始密码是 123456（员工自己登录后可以在「我的」里改）。</div>`}
+        <div class="card">
+          <label class="field"><span>姓名</span><input class="in" id="st-name" maxlength="40" autocomplete="off" value="${esc(u ? u.name : "")}"></label>
+          <label class="field"><span>手机号</span><input class="in" id="st-phone" type="tel" inputmode="numeric" maxlength="11" autocomplete="off" value="${esc(u ? u.phone : "")}"></label>
+          ${u ? `<label class="field"><span>新密码</span><input class="in" id="st-pw" type="password" maxlength="64" autocomplete="new-password" placeholder="不改就留空"></label>` : ""}
           <label class="field"><span>岗位</span><select class="in" id="st-role">${roleOpts}</select></label>
         </div>`,
       onOk: async () => {
         const val = (k) => { const el = $(k); return el ? el.value.trim() : ""; };
         const body = { name: val("st-name"), phone: val("st-phone"), role: val("st-role") };
-        const pw = val("st-pw"); if (pw) body.password = pw;
-        const r = await api("PUT", "/staff/" + id, body);
-        toast(`已保存 ${r.user.name}`);
-        state.staffList = await api("GET", "/staff"); render();
+        if (u && val("st-pw")) body.password = val("st-pw");
+        const r = await api(u ? "PUT" : "POST", u ? "/staff/" + u.id : "/staff", body);
+        toast(u ? `已保存 ${r.user.name}` : `已添加 ${r.user.name}（${r.user.roleLabel}），初始密码 123456`);
+        if (route.v === "staffList") { state.staffList = await api("GET", "/staff"); render(); }
       }
     });
   },
@@ -1262,15 +1589,18 @@ const A = {
       onCancel: () => toast("已保留，标记为已报销")
     });
   },
-  purgeSettlement(id) {
+  // 删结清记录这一行；这次报销还保留着的记录和发票一起删（确认框里写清楚会删什么）
+  deleteSettlement(id) {
     const s = (state.settlements || []).find(x => x.id === id);
     if (!s) return;
     modal({
-      title: "删除这批报销记录？", body: `${s.payees} · ${s.kept} 笔记录连同发票文件一起删除，删除后无法恢复。`,
+      title: "删除这条结清记录？",
+      body: s.kept ? `${s.payees} · ${money(s.amount)}。还保留着的 ${s.kept} 笔报销记录和发票文件会一起删除，删除后无法恢复。`
+        : `${s.payees} · ${s.count} 笔 · ${money(s.amount)}。只删这一条记录，删除后无法恢复。`,
       danger: true, okText: "删除",
       onOk: async () => {
-        const x = await api("POST", `/settlements/${id}/purge`);
-        toast(`已删除 ${x.count} 笔记录`);
+        await api("DELETE", "/settlements/" + id);
+        toast("已删除");
         await loadView("stats").catch(() => { }); render();
       }
     });
@@ -1380,15 +1710,12 @@ const A = {
   },
   modalCancel() { const o = modalState; closeModal(); if (o && o.onCancel) o.onCancel(); },
   lightboxFromEl(el) {
-    try { lightbox = { photos: JSON.parse(el.getAttribute("data-gallery")), i: +el.getAttribute("data-i") || 0 }; renderLightbox(); }
-    catch (e) { }
+    let photos;
+    try { photos = JSON.parse(el.getAttribute("data-gallery")); } catch (e) { return; }
+    openLightbox(photos, +el.getAttribute("data-i") || 0, el.getBoundingClientRect ? el.getBoundingClientRect() : null);
   },
-  lbStep(d) {
-    if (!lightbox) return;
-    const n = lightbox.photos.length;
-    lightbox.i = (lightbox.i + d + n) % n; renderLightbox();
-  },
-  closeLightbox() { lightbox = null; renderLightbox(); }
+  lbStep(d) { lbGo(d); },
+  closeLightbox(dir, vy) { closeLightboxNow(dir || 0, vy || 0, false); }
 };
 
 /* ================= 启动 ================= */
@@ -1396,15 +1723,34 @@ window.go = go; window.goBack = goBack; window.A = A;
 window.addEventListener("beforeinstallprompt", (e) => { e.preventDefault(); deferredInstall = e; });
 window.addEventListener("appinstalled", () => { deferredInstall = null; toast("已安装到桌面"); });
 document.addEventListener("keydown", (e) => {
-  if (lightbox) {
-    if (e.key === "Escape") A.closeLightbox();
-    else if (e.key === "ArrowLeft") A.lbStep(-1);
-    else if (e.key === "ArrowRight") A.lbStep(1);
-    return;
-  }
+  if (lightbox) return;            // 大图查看器自己处理按键
   if (modalState && e.key === "Escape") { A.modalCancel(); return; }
   if (route.v === "form" && (e.metaKey || e.ctrlKey) && e.key === "Enter") A.submitForm();
 });
+
+// 电脑上把发票图片拖进发票框，或截图后 Ctrl+V 粘贴（跟单系统同一个做法）。
+// 只拦拖进来的文件：拖到框外也不会让浏览器直接打开文件、把填了一半的表单冲掉；拖文字进输入框照常
+(function setupDropPaste() {
+  const zoneOf = t => t && t.closest ? t.closest("[data-drop]") : null;
+  const hasFiles = e => !!e.dataTransfer && Array.prototype.indexOf.call(e.dataTransfer.types || [], "Files") >= 0;
+  document.addEventListener("dragover", e => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    const z = zoneOf(e.target); if (z) z.classList.add("drop");
+  });
+  document.addEventListener("dragleave", e => { const z = zoneOf(e.target); if (z && !z.contains(e.relatedTarget)) z.classList.remove("drop"); });
+  document.addEventListener("drop", e => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    const z = zoneOf(e.target);
+    if (z) { z.classList.remove("drop"); A.queuePhotos(Array.prototype.slice.call(e.dataTransfer.files)); }
+  });
+  document.addEventListener("paste", e => {
+    if (route.v !== "form" || !state.form) return;
+    const files = Array.prototype.slice.call((e.clipboardData && e.clipboardData.files) || []).filter(looksLikeImage);
+    if (files.length) { e.preventDefault(); A.queuePhotos(files); }
+  });
+})();
 
 (async function boot() {
   // 系统推送点进来会带 ?v=approve 之类的参数，决定进哪一页

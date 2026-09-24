@@ -57,13 +57,35 @@ const apiCall = (method, p, opts) => call(method, "/api" + p, opts);
 
 const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg==", "base64");
 const PDF = Buffer.from("%PDF-1.4\n% fake invoice\n");
-function claimForm(fields, files = []) {
+// 发票跟跟单系统一样先逐张上传，提交报销时只带文件 id
+function uploadFile(token, f) {
   const fd = new FormData();
-  for (const [k, v] of Object.entries(fields)) fd.append(k, v);
-  for (const f of files) fd.append("files", new Blob([f.data], { type: f.type }), f.name);
-  return fd;
+  fd.append("file", new Blob([f.data], { type: f.type }), f.name);
+  return apiCall("POST", "/upload", { token, form: fd });
+}
+async function claimBody(token, fields, files = []) {
+  const ids = [];
+  for (const f of files) {
+    const r = await uploadFile(token, f);
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    ids.push(r.data.id);
+  }
+  return Object.assign({ files: ids }, fields);
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// 以前能传 PDF，老单子上还挂着：直接写库 + 放文件，模拟一张这样的老单子（导出、查看都要照样能用）
+function legacyPdf(claim, name) {
+  const { DatabaseSync } = require("node:sqlite");
+  const d = new DatabaseSync(path.join(DATA_DIR, "baoxiao.db"));
+  try {
+    const id = "legacy" + Date.now() + ".pdf";
+    fs.writeFileSync(path.join(DATA_DIR, "bx_files", claim.id, id), PDF);
+    const files = JSON.parse(d.prepare("SELECT files FROM claims WHERE id=?").get(claim.id).files);
+    files.push({ id, name, type: "application/pdf", size: PDF.length });
+    d.prepare("UPDATE claims SET files=? WHERE id=?").run(JSON.stringify(files), claim.id);
+  } finally { d.close(); }
+  return claim;
+}
 
 const tests = [];
 const test = (name, fn) => tests.push([name, fn]);
@@ -172,21 +194,28 @@ test("修改密码：只能改自己的，原密码要对，改完新密码能�
   assert.equal((await apiCall("POST", "/login", { json: { phone: "13800000003", password: "newpass1" } })).status, 200, "新密码能登录");
 });
 
-test("提交报销：不用选审批人，金额按分存、只收图片和 PDF、中文文件名不乱码、通知管理员", async () => {
-  const fd = claimForm({ category: "车费", amount: "45.5", spentOn: "2026-08-09", reason: "去惠锦一厂" }, [
+test("提交报销：不用选审批人，金额按分存、只收图片、中文文件名不乱码、通知管理员", async () => {
+  const txt = await uploadFile(T.zhang, { data: Buffer.from("x"), type: "text/plain", name: "note.txt" });
+  assert.equal(txt.status, 400, "不是图片的上传直接拒绝");
+  assert.equal((await uploadFile(T.zhang, { data: PDF, type: "application/pdf", name: "电子发票.pdf" })).status, 400, "跟跟单系统一样只收图片");
+  assert.equal((await uploadFile(null, { data: PNG, type: "image/png", name: "a.png" })).status, 401, "没登录不能上传");
+  const body = await claimBody(T.zhang, { category: "车费", amount: "45.5", spentOn: "2026-08-09", reason: "去惠锦一厂" }, [
     { data: PNG, type: "image/png", name: "发票1.png" },
-    { data: PDF, type: "application/pdf", name: "电子发票.pdf" },
-    { data: Buffer.from("x"), type: "text/plain", name: "note.txt" }
+    { data: PNG, type: "image/png", name: "发票2.png" }
   ]);
-  const r = await apiCall("POST", "/claims", { token: T.zhang, form: fd });
+  const staged = path.join(DATA_DIR, "bx_tmp", body.files[0]);
+  assert.ok(fs.existsSync(staged), "上传后先放在临时目录");
+  const r = await apiCall("POST", "/claims", { token: T.zhang, json: body });
   assert.equal(r.status, 200, JSON.stringify(r.data));
   const c = r.data.claim;
   assert.equal(c.amount, 4550);
   assert.equal(c.status, "pending");
   assert.equal(c.approverName, "");
-  assert.equal(c.files.length, 2);
-  assert.deepEqual(c.files.map((f) => f.name).sort(), ["发票1.png", "电子发票.pdf"].sort());
-  T.c1 = c;
+  assert.deepEqual(c.files.map((f) => f.name), ["发票1.png", "发票2.png"], "按上传顺序排");
+  assert.ok(!fs.existsSync(staged), "提交后挪走了");
+  assert.ok(fs.existsSync(path.join(DATA_DIR, "bx_files", c.id, body.files[0])), "挪进了报销单目录");
+  assert.equal((await apiCall("POST", "/claims", { token: T.zhang, json: body })).status, 400, "同一个文件不能再挂到第二张单上");
+  T.c1 = legacyPdf(c, "电子发票.pdf");
   const meA = (await apiCall("GET", "/me", { token: T.admin })).data;
   assert.equal(meA.counts.toApprove, 1);
   assert.equal(meA.counts.unread, 1);
@@ -210,9 +239,9 @@ test("发票文件：签名链接能取到原文件，改签名/过期被拒；�
   assert.equal(again.url, f.url);
 });
 
-test("参数校验：金额格式、日期必须真实且不是未来、文件内容必须真是图片", async () => {
-  const bad = (fields, files) => apiCall("POST", "/claims", { token: T.zhang,
-    form: claimForm(Object.assign({ category: "车费", amount: "10", spentOn: "2026-08-01" }, fields), files) });
+test("参数校验：金额格式、日期必须真实且不是未来、文件内容必须真是图片、只能用自己传的文件", async () => {
+  const bad = (fields) => apiCall("POST", "/claims", { token: T.zhang,
+    json: Object.assign({ category: "车费", amount: "10", spentOn: "2026-08-01" }, fields) });
   assert.equal((await bad({ amount: "1.234" })).status, 400);
   assert.equal((await bad({ amount: "0" })).status, 400);
   assert.equal((await bad({ amount: "abc" })).status, 400);
@@ -220,9 +249,16 @@ test("参数校验：金额格式、日期必须真实且不是未来、文件�
   assert.equal((await bad({ spentOn: "2026-02-30" })).status, 400);
   assert.equal((await bad({ spentOn: "2099-01-01" })).status, 400);
   assert.equal((await bad({ category: "" })).status, 400);
-  const fake = await bad({}, [{ data: Buffer.from("<script>alert(1)</script>"), type: "image/png", name: "x.png" }]);
+  assert.equal((await bad({ files: "abc" })).status, 400);
+  assert.equal((await bad({ files: ["../../baoxiao.db"] })).status, 400);
+  const fake = await uploadFile(T.zhang, { data: Buffer.from("<script>alert(1)</script>"), type: "image/png", name: "x.png" });
   assert.equal(fake.status, 400);
   assert.match(fake.data.error, /不是有效的图片/);
+  assert.deepEqual(fs.readdirSync(path.join(DATA_DIR, "bx_tmp")), [], "假图片不能留在临时目录");
+  const others = await uploadFile(T.wang, { data: PNG, type: "image/png", name: "w.png" });
+  const stolen = await bad({ files: [others.data.id] });
+  assert.equal(stolen.status, 400, "别人传的文件不能挂到自己的单上");
+  assert.match(stolen.data.error, /已失效/);
   const mine = (await apiCall("GET", "/claims/mine", { token: T.zhang })).data.list;
   assert.equal(mine.length, 1, "校验失败的不能留下单子");
 });
@@ -238,7 +274,7 @@ test("权限：别的员工看不到、主管能看但批不了、只有管理�
 });
 
 test("驳回 → 修改重新提交 → 通过（记下是谁批的）；已通过的本人不能改也不能删", async () => {
-  const r2 = await apiCall("POST", "/claims", { token: T.zhang, form: claimForm(
+  const r2 = await apiCall("POST", "/claims", { token: T.zhang, json: await claimBody(T.zhang,
     { category: "快递费", amount: "13", spentOn: "2026-08-16", reason: "" },
     [{ data: PNG, type: "image/png", name: "a.png" }]) });
   T.c2 = r2.data.claim;
@@ -251,19 +287,27 @@ test("驳回 → 修改重新提交 → 通过（记下是谁批的）；已通�
   // 修改：删掉原来那张图，换一张新的
   const oldFile = path.join(DATA_DIR, "bx_files", T.c2.id, T.c2.files[0].id);
   assert.ok(fs.existsSync(oldFile));
-  assert.equal((await apiCall("PUT", "/claims/" + T.c2.id, { token: T.zhang, form: claimForm(
-    { category: "快递费", amount: "20", spentOn: "2026-08-16" }) })).status, 400, "缺 keepFiles 不能当成全删");
+  assert.equal((await apiCall("PUT", "/claims/" + T.c2.id, { token: T.zhang, json:
+    { category: "快递费", amount: "20", spentOn: "2026-08-16" } })).status, 400, "缺文件清单不能当成全删");
   assert.ok(fs.existsSync(oldFile));
-  const up = await apiCall("PUT", "/claims/" + T.c2.id, { token: T.zhang, form: claimForm(
-    { category: "快递费", amount: "20", spentOn: "2026-08-16", reason: "补拍发票", keepFiles: "[]" },
+  const up = await apiCall("PUT", "/claims/" + T.c2.id, { token: T.zhang, json: await claimBody(T.zhang,
+    { category: "快递费", amount: "20", spentOn: "2026-08-16", reason: "补拍发票" },
     [{ data: PNG, type: "image/png", name: "b.png" }]) });
   assert.equal(up.status, 200, JSON.stringify(up.data));
   assert.equal(up.data.claim.status, "pending");
   assert.equal(up.data.claim.amount, 2000);
   assert.equal(up.data.claim.approverName, "");
-  assert.equal(up.data.claim.files.length, 1);
+  assert.deepEqual(up.data.claim.files.map((f) => f.name), ["b.png"]);
   assert.ok(!fs.existsSync(oldFile), "被移除的旧图应从磁盘删掉");
   T.c2 = up.data.claim;
+  // 保留原来的、再加一张：顺序照前端给的来
+  const more = await claimBody(T.zhang, { category: "快递费", amount: "20", spentOn: "2026-08-16", reason: "补拍发票" },
+    [{ data: PNG, type: "image/png", name: "c.png" }]);
+  more.files = more.files.concat([T.c2.files[0].id]);
+  const up2 = await apiCall("PUT", "/claims/" + T.c2.id, { token: T.zhang, json: more });
+  assert.equal(up2.status, 200, JSON.stringify(up2.data));
+  assert.deepEqual(up2.data.claim.files.map((f) => f.name), ["c.png", "b.png"]);
+  T.c2 = up2.data.claim;
 
   const ok = await apiCall("POST", `/claims/${T.c1.id}/approve`, { token: T.admin, json: { version: T.c1.version } });
   assert.equal(ok.status, 200, JSON.stringify(ok.data));
@@ -271,15 +315,15 @@ test("驳回 → 修改重新提交 → 通过（记下是谁批的）；已通�
   assert.equal(ok.data.claim.approverName, "吴管理");
   T.c1 = ok.data.claim;
   assert.equal((await apiCall("DELETE", "/claims/" + T.c1.id, { token: T.zhang })).status, 400);
-  assert.equal((await apiCall("PUT", "/claims/" + T.c1.id, { token: T.zhang, form: claimForm(
-    { category: "车费", amount: "1", spentOn: "2026-08-09", keepFiles: "[]" }) })).status, 400);
+  assert.equal((await apiCall("PUT", "/claims/" + T.c1.id, { token: T.zhang, json:
+    { category: "车费", amount: "1", spentOn: "2026-08-09", files: [] } })).status, 400);
 });
 
 test("审批要核对版本：看到之后单子被改过，单个审批和批量审批都拒绝", async () => {
-  const r = await apiCall("POST", "/claims", { token: T.zhang, form: claimForm({ category: "车费", amount: "10", spentOn: "2026-08-20" }) });
+  const r = await apiCall("POST", "/claims", { token: T.zhang, json: { category: "车费", amount: "10", spentOn: "2026-08-20" } });
   const seen = r.data.claim;
-  const up = await apiCall("PUT", "/claims/" + seen.id, { token: T.zhang, form: claimForm(
-    { category: "车费", amount: "1000", spentOn: "2026-08-20", keepFiles: "[]" }) });
+  const up = await apiCall("PUT", "/claims/" + seen.id, { token: T.zhang, json:
+    { category: "车费", amount: "1000", spentOn: "2026-08-20", files: [] } });
   assert.equal(up.data.claim.amount, 100000);
   assert.ok(up.data.claim.version > seen.version);
   const stale = await apiCall("POST", `/claims/${seen.id}/approve`, { token: T.admin, json: { version: seen.version } });
@@ -293,8 +337,8 @@ test("审批要核对版本：看到之后单子被改过，单个审批和批�
 });
 
 test("管理员自己提交 = 直接通过", async () => {
-  const r = await apiCall("POST", "/claims", { token: T.admin, form: claimForm(
-    { category: "电费", amount: "1710.78", spentOn: "2026-08-31", reason: "8月电费" }) });
+  const r = await apiCall("POST", "/claims", { token: T.admin, json:
+    { category: "电费", amount: "1710.78", spentOn: "2026-08-31", reason: "8月电费" } });
   assert.equal(r.data.claim.status, "approved");
   assert.equal(r.data.claim.approverName, "吴管理");
   T.c3 = r.data.claim;
@@ -335,11 +379,11 @@ test("导出明细：直接一个 Excel 文件（不是 zip），汇总页 + 每
   assert.equal(row.getCell(2).value, 45.5);
   assert.equal(row.getCell(3).value, "车费");
   const imgs = zs.getImages();
-  assert.equal(imgs.length, 1, "PNG 发票要作为真实图片嵌进表格");
+  assert.equal(imgs.length, 2, "两张 PNG 发票都要作为真实图片嵌进表格");
   assert.equal(Math.floor(imgs[0].range.tl.nativeRow), 1, "图片放在这张单子那一行");
   const media = wb.model.media.find((m) => m.index === Number(imgs[0].imageId));
   assert.ok(media && Buffer.compare(Buffer.from(media.buffer), PNG) === 0, "嵌进去的就是原图");
-  assert.ok([5, 6].some((c) => String(row.getCell(c).value || "").includes("电子发票.pdf")), "PDF 放不进格子，写上文件名");
+  assert.ok([5, 6, 7].some((c) => String(row.getCell(c).value || "").includes("电子发票.pdf")), "老单子里的 PDF 放不进格子，写上文件名");
   assert.equal(zs.getRow(zs.rowCount).getCell(1).value, "汇总");
   assert.equal(wb.getWorksheet("吴管理").getImages().length, 0);
 });
@@ -370,7 +414,7 @@ test("已报销：核对版本号 → 标记已报销（记录先保留）→ �
   assert.equal(r.status, 200, JSON.stringify(r.data));
   assert.equal(r.data.count, 2);
   assert.equal(r.data.amount, 175628);
-  assert.equal(r.data.files, 2);
+  assert.equal(r.data.files, 3);
 
   // 先保留：记录还在、标记为已报销、不能再改/删/驳回，文件也还在
   const c1 = (await apiCall("GET", "/claims/" + T.c1.id, { token: T.zhang })).data.claim;
@@ -414,7 +458,7 @@ test("删除自己待审批的单：记录和图片都删掉", async () => {
 test("批量通过 + 通知已读 + 推送订阅校验", async () => {
   const items = [];
   for (const amt of ["1", "2"]) {
-    const r = await apiCall("POST", "/claims", { token: T.wang, form: claimForm({ category: "其他", amount: amt, spentOn: "2026-09-01" }) });
+    const r = await apiCall("POST", "/claims", { token: T.wang, json: { category: "其他", amount: amt, spentOn: "2026-09-01" } });
     items.push({ id: r.data.claim.id, version: r.data.claim.version });
   }
   assert.equal((await apiCall("POST", "/claims/approve-batch", { token: T.zhang, json: { items } })).status, 403);
@@ -480,7 +524,7 @@ test("任命审批人：被任命的人能审批，管理员只剩查看", async
   }
 
   // 王五提交一笔：通知发给张三（不再发给管理员），管理员批不了，张三能批
-  const sub = await apiCall("POST", "/claims", { token: T.wang, form: claimForm({ category: "车费", amount: "8", spentOn: "2026-09-02" }) });
+  const sub = await apiCall("POST", "/claims", { token: T.wang, json: { category: "车费", amount: "8", spentOn: "2026-09-02" } });
   const c = sub.data.claim;
   assert.equal(c.status, "pending");
   assert.match((await apiCall("GET", "/notifications", { token: T.zhang })).data.list[0].text, /王五 提交了报销/);
@@ -507,7 +551,7 @@ test("任命审批人：被任命的人能审批，管理员只剩查看", async
   assert.equal((await apiCall("POST", `/settlements/${st.data.id}/purge`, { token: T.zhang })).status, 200);
 
   // 张三自己提交的直接算通过（他是审批人）
-  const own = await apiCall("POST", "/claims", { token: T.zhang, form: claimForm({ category: "餐费", amount: "3", spentOn: "2026-09-02" }) });
+  const own = await apiCall("POST", "/claims", { token: T.zhang, json: { category: "餐费", amount: "3", spentOn: "2026-09-02" } });
   assert.equal(own.data.claim.status, "approved");
   assert.equal(own.data.claim.approverName, "张三");
 
@@ -517,6 +561,35 @@ test("任命审批人：被任命的人能审批，管理员只剩查看", async
   assert.equal((await me(T.zhang)).canView, false);
   assert.equal((await apiCall("GET", "/claims/approvals", { token: T.zhang })).status, 403);
   await apiCall("DELETE", "/claims/" + own.data.claim.id, { token: T.admin });
+});
+
+test("删除结清记录：只有审批人能删；还保留着的记录和发票一起删，没保留的只删这一行", async () => {
+  const own = await apiCall("POST", "/claims", { token: T.admin, json: await claimBody(T.admin,
+    { category: "办公用品", amount: "66", spentOn: "2026-09-03" }, [{ data: PNG, type: "image/png", name: "p.png" }]) });
+  const c = own.data.claim;
+  const st = await apiCall("POST", "/settle", { token: T.admin, json: { items: [{ id: c.id, version: c.version }] } });
+  assert.equal(st.status, 200);
+  const sid = st.data.id;
+  assert.equal((await apiCall("GET", "/settlements", { token: T.admin })).data.list.find((x) => x.id === sid).kept, 1);
+
+  assert.equal((await apiCall("DELETE", "/settlements/" + sid, { token: T.zhang })).status, 403);
+  assert.equal((await apiCall("DELETE", "/settlements/" + sid, { token: T.li })).status, 403, "主管只读，不能删");
+  const del = await apiCall("DELETE", "/settlements/" + sid, { token: T.admin });
+  assert.equal(del.status, 200);
+  assert.equal(del.data.count, 1);
+  assert.equal((await apiCall("GET", "/claims/" + c.id, { token: T.admin })).status, 404, "保留着的记录一起删了");
+  assert.ok(!fs.existsSync(path.join(DATA_DIR, "bx_files", c.id)), "发票目录一起删了");
+  let list = (await apiCall("GET", "/settlements", { token: T.admin })).data.list;
+  assert.ok(!list.some((x) => x.id === sid), "结清记录这一行没了");
+
+  // 记录早就删掉了的（kept=0）：只删这一行
+  const empty = list.find((x) => x.kept === 0);
+  assert.ok(empty, "前面的测试留下过 kept=0 的结清记录");
+  const del2 = await apiCall("DELETE", "/settlements/" + empty.id, { token: T.admin });
+  assert.equal(del2.data.count, 0);
+  list = (await apiCall("GET", "/settlements", { token: T.admin })).data.list;
+  assert.ok(!list.some((x) => x.id === empty.id));
+  assert.equal((await apiCall("DELETE", "/settlements/" + empty.id, { token: T.admin })).status, 404);
 });
 
 test("前端静态资源：首页、manifest 不缓存、单页兜底", async () => {
