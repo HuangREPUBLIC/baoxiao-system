@@ -83,8 +83,8 @@ const setMoney = (row, from, to) => { for (let c = from; c <= to; c++) row.getCe
 // 打印报销单时横向、宽度缩到一页
 const PAGE = { orientation: "landscape", fitToPage: true, fitToWidth: 1, fitToHeight: 0, paperSize: 9 };
 
-/** rows: 已通过的报销单（数据库原始行）。返回 Promise<{ buffer, filename, count, cents }> */
-async function buildExport(rows) {
+/** rows: 已通过的报销单（数据库原始行），company: 公司简称（写进文件名）。返回 Promise<{ buffer, filename, count, cents }> */
+async function buildExport(rows, company) {
   const byUser = new Map();
   for (const r of rows) {
     if (!byUser.has(r.user_id)) byUser.set(r.user_id, { id: r.user_id, name: r.user_name, claims: [] });
@@ -167,7 +167,7 @@ async function buildExport(rows) {
 
   return {
     buffer: Buffer.from(await wb.xlsx.writeBuffer()),
-    filename: `报销明细_${label}_${people.length}人_${yuanText(totalCents)}元.xlsx`,
+    filename: `报销明细_${company}_${label}_${people.length}人_${yuanText(totalCents)}元.xlsx`,
     count: rows.length,
     cents: totalCents
   };

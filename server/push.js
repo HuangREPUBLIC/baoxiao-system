@@ -77,10 +77,11 @@ async function sendOne(row, payload) {
 
 /**
  * 给若干用户（已去重，由 routes 的 notify 负责）的所有设备推送。payload: { title, body, url, tag }
- * 调用方不用 await：失败已在内部咽掉。测试环境不真的发（没有真实的推送服务）。
+ * 调用方不用 await：失败已在内部咽掉。测试环境不真的发（没有真实的推送服务），只打一行日志让测试核对标题。
  */
 async function sendToUsers(ids, payload) {
-  if (process.env.NODE_ENV === "test" || !ids.length) return;
+  if (!ids.length) return;
+  if (process.env.NODE_ENV === "test") return console.log("[push:test] " + JSON.stringify({ ids, title: payload.title }));
   try {
     const rows = ids.flatMap((id) => db.prepare("SELECT * FROM push_subscriptions WHERE user_id = ?").all(id));
     await Promise.all(rows.map((r) => sendOne(r, payload)));

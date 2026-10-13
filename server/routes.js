@@ -8,15 +8,17 @@
  *   另有一个「导出明细」（一个 Excel，发票图片直接嵌在表格里），跟报销流程不绑定。
  * 发票跟跟单系统一样选完就逐张上传（POST /upload），提交报销时只带文件 id。
  *
- * 谁能做什么：
+ * 多公司（总部 + 宝坻分部，见 companies.js）：下面说的一切都只在「当前公司」（req.company，authRequired 里判定）里算——
+ * 报销单、审批、待批数、统计、导出、结清记录、通知都按公司分开；别的公司的单子、结清记录一律当作不存在（404）。
+ *
+ * 谁能做什么（都是在当前公司里）：
  *   - 所有员工：提交报销；看、改、删自己没通过的单（已通过/已报销的不能再改/删，免得统计对不上）
- *   - 审批人（全公司一个，管理员任命）：审批所有人的单、确认已报销、删除报销记录；自己提交的直接算通过
- *   - 管理员 + 主管（跟单系统岗位模板是"主管权限"的，比如业务主管/技术主管）：能看审批页和月底统计
+ *   - 审批人（每个公司一个，管理员任命）：审批所有人的单、确认已报销、删除报销记录；自己提交的直接算通过
+ *   - 管理员 + 这个公司的主管（跟单系统岗位模板是"主管权限"的，比如业务主管/技术主管）：能看审批页和月底统计
  *     （包括别人的单和发票），但不能审批、不能确认已报销、不能导出——只读。
- *     还没任命审批人时管理员暂时兼任，任命之后管理员和主管就只剩「看」。任命入口在「我的 → 审批人」。
+ *     这个公司还没任命审批人时管理员暂时兼任，任命之后管理员和主管就只剩「看」。任命入口在「我的 → 审批人」。
  *   审批/统计相关的接口对其他人一律 403，前端也根本不显示这些入口。
- *   - 员工管理（本系统自己维护员工账号，不再共用跟单系统的库）：管理员和审批人都能看到全部员工（含离职的）、
- *     新增（初始密码固定 123456）、改资料/岗位/重置密码、删除（标记离职），在「我的 → 员工管理」。
+ *   - 员工管理在 staff.js（管理员 + 审批人，审批人只管本公司）。
  *   - 改密码：谁都能改自己的（要输对原密码），在「我的 → 修改密码」；密码忘了目前没有找回入口，只能让管理员/审批人知会一声。
  *
  * "看到的必须就是现在的"：审批和确认已报销时，前端带上页面上每张单的版本号（updated_at），
@@ -30,6 +32,7 @@ const fs = require("fs");
 const path = require("path");
 const { db, tx, uid, users, filesOf, FILE_DIR, TMP_DIR } = require("./db");
 const A = require("./auth");
+const C = require("./companies");
 const P = require("./push");
 const { buildExport } = require("./export");
 
@@ -43,10 +46,10 @@ const money = (cents) => {
   return (cents < 0 ? "-" : "") + "¥" + i.replace(/\B(?=(\d{3})+(?!\d))/g, ",") + "." + d;
 };
 const getClaim = (id) => db.prepare("SELECT * FROM claims WHERE id = ?").get(String(id || ""));
-// 这个人有权看的单；没有或看不到一律 404（不透露别人的单存不存在）
-function visibleClaim(u, id) {
+// 当前公司里这个人有权看的单；没有、看不到、或者是别的公司的，一律 404（不透露别人的单存不存在）
+function visibleClaim(req, id) {
   const r = getClaim(id);
-  if (!r || !canView(u, r)) throw bad("报销单不存在或已删除", 404);
+  if (!r || r.company_id !== req.company.id || !canView(req.user, r)) throw bad("报销单不存在或已删除", 404);
   return r;
 }
 const claimDir = (id) => path.join(FILE_DIR, id);
@@ -56,28 +59,26 @@ const versionOf = (r) => r.updated_at || r.created_at;
 // 新版本号保证比旧的大（同一毫秒内连改两次也能区分）
 const nextVersion = (r) => Math.max(Date.now(), versionOf(r) + 1);
 
-/* ---------------- 权限 ---------------- */
+/* ---------------- 权限（审批人、主管都按单子所属的公司算） ---------------- */
 const OPEN = (r) => r.status === "pending" || r.status === "rejected";
 const isOwner = (u, r) => r.user_id === u.id;
-const canView = (u, r) => isOwner(u, r) || A.canViewApprovals(u);
+const canView = (u, r) => isOwner(u, r) || A.canViewApprovals(u, r.company_id);
 const canEdit = (u, r) => isOwner(u, r) && OPEN(r);
-const canDelete = (u, r) => (isOwner(u, r) && OPEN(r)) || A.isApprover(u);
-const canDecide = (u, r) => A.isApprover(u) && r.status !== "settled";
+const canDelete = (u, r) => (isOwner(u, r) && OPEN(r)) || A.isApprover(u, r.company_id);
+const canDecide = (u, r) => A.isApprover(u, r.company_id) && r.status !== "settled";
 const settleable = (r) => r.status === "approved";
-const canSettle = (u, r) => settleable(r) && A.isApprover(u);
+const canSettle = (u, r) => settleable(r) && A.isApprover(u, r.company_id);
 // 管理员不是审批人时点到了要操作的接口：告诉他这是只读，别以为是坏了
 const notApproverMsg = (u) => (A.isAdmin(u) ? "你现在只能查看，审批和报销要由审批人来操作" : "只有审批人可以操作");
-// 接口级权限：ok(user) 不成立就 403，msg 可以是随人变的函数
+// 接口级权限：ok(user, 当前公司id) 不成立就 403，msg 可以是随人变的函数
 const requireUser = (ok, msg) => (req, res, next) =>
-  ok(req.user) ? next() : res.status(403).json({ error: typeof msg === "function" ? msg(req.user) : msg });
+  ok(req.user, req.company.id) ? next() : res.status(403).json({ error: typeof msg === "function" ? msg(req.user) : msg });
 const approverRequired = requireUser(A.isApprover, notApproverMsg);
 // 只看不改的接口（审批列表、统计、结清记录）：审批人、管理员、主管都放行
 const approvalViewRequired = requireUser(A.canViewApprovals, "没有权限");
 const adminRequired = requireUser(A.isAdmin, "只有管理员可以操作");
-// 员工管理（查看名单 + 新增 + 编辑）：管理员和审批人都能做
-const staffManagerRequired = requireUser((u) => A.isAdmin(u) || A.isApprover(u), "只有管理员和审批人可以管理员工");
-const approverIds = () => users.active().filter(A.isApprover).map((x) => x.id);
-const PHONE_RE = /^1[3-9]\d{9}$/;
+// 某个公司现在能审批的人（任命了就是那一个，没任命就是管理员们）
+const approverIds = (cid) => C.membersOf(cid).filter((u) => A.isApprover(u, cid)).map((x) => x.id);
 
 function claimPublic(r, u) {
   return {
@@ -91,15 +92,21 @@ function claimPublic(r, u) {
   };
 }
 
-/* ---------------- 通知（站内 + 系统推送） ---------------- */
-function notify(userIds, text, claimId, push) {
+/* ---------------- 通知（站内 + 系统推送） ----------------
+ * 站内通知记在公司名下（通知列表按公司分开）。系统推送是在 App 外面弹的，分不出公司：
+ * 收件人属于多个公司时标题前加公司简称（「宝坻分部 · 新的报销待审批」），只属于一个的跟以前一样；
+ * 链接都带上公司（?v=approve&c=bd），点开先切到那个公司。 */
+function notify(userIds, text, claimId, push, cid) {
   const ids = [...new Set(userIds.filter(Boolean))];
   const now = Date.now();
   for (const id of ids) {
-    db.prepare("INSERT INTO notifications(id,user_id,claim_id,text,created_at) VALUES(?,?,?,?,?)")
-      .run(uid(), id, claimId || null, text, now);
+    db.prepare("INSERT INTO notifications(id,user_id,company_id,claim_id,text,created_at) VALUES(?,?,?,?,?,?)")
+      .run(uid(), id, cid, claimId || null, text, now);
   }
-  P.sendToUsers(ids, Object.assign({ body: text }, push));
+  const payload = Object.assign({ body: text }, push, { url: push.url + "&c=" + cid });
+  const multi = ids.filter((id) => C.companiesOf(users.byId(id)).length > 1);
+  P.sendToUsers(ids.filter((id) => !multi.includes(id)), payload);
+  P.sendToUsers(multi, Object.assign({}, payload, { title: C.byId(cid).short + " · " + push.title }));
 }
 
 /* ---------------- 登录（带失败次数限制） ---------------- */
@@ -135,18 +142,24 @@ router.post("/login", async (req, res, next) => {
     const ok = await A.verifyPassword(password, u && u.password_hash);
     if (!u || !ok) { noteFail("p:" + phone); noteFail("ip:" + ip); throw bad("手机号或密码不正确"); }
     loginFails.delete("p:" + phone);
-    res.json({ token: A.signToken(u), user: A.userPublic(u) });
+    res.json({ token: A.signToken(u), user: A.userPublic(u, (C.resolve(u, "") || {}).id) });
   } catch (e) { next(e); }
 });
 
-// canView：看得到审批/统计两个入口（审批人 + 管理员）；canAct：真能审批、确认已报销（只有审批人）
+// canView：看得到审批/统计两个入口（审批人 + 管理员 + 主管）；canAct：真能审批、确认已报销（只有审批人）。都是当前公司的。
+// company 是服务端实际用的当前公司（前端跟着它走）；companies 是他所属的全部公司，各带待批数、未读数，
+// 前端只在属于两个及以上公司时才显示切换入口，并在上面提醒另一个公司有事
 router.get("/me", A.authRequired, (req, res) => {
-  const u = req.user;
-  const canAct = A.isApprover(u), canView = A.canViewApprovals(u);
-  const toApprove = canView ? db.prepare("SELECT COUNT(*) c FROM claims WHERE status='pending'").get().c : 0;
-  const unread = db.prepare("SELECT COUNT(*) c FROM notifications WHERE user_id=? AND read_at IS NULL").get(u.id).c;
-  const a = A.approver();
-  res.json({ user: A.userPublic(u), counts: { toApprove, unread }, canView, canAct,
+  const u = req.user, cid = req.company.id;
+  const companies = C.companiesOf(u).map((c) => ({
+    id: c.id, short: c.short, name: c.name,
+    toApprove: A.canViewApprovals(u, c.id) ? db.prepare("SELECT COUNT(*) c FROM claims WHERE company_id=? AND status='pending'").get(c.id).c : 0,
+    unread: db.prepare("SELECT COUNT(*) c FROM notifications WHERE user_id=? AND company_id=? AND read_at IS NULL").get(u.id, c.id).c
+  }));
+  const cur = companies.find((c) => c.id === cid);
+  const a = C.approver(cid);
+  res.json({ user: A.userPublic(u, cid), company: { id: cid, short: req.company.short, name: req.company.name }, companies,
+    counts: { toApprove: cur.toApprove, unread: cur.unread }, canView: A.canViewApprovals(u, cid), canAct: A.isApprover(u, cid),
     approver: a ? { id: a.id, name: a.name } : null });
 });
 
@@ -165,87 +178,41 @@ router.put("/me/password", A.authRequired, async (req, res, next) => {
 });
 
 /* ---------------- 任命审批人（仅管理员） ---------------- */
-// 全公司只有一个审批人。userId 传空表示取消任命，回到「管理员暂时兼任」。
+// 每个公司一个审批人，任命的是当前公司的，候选名单只有这个公司的在职员工。userId 传空表示取消任命，回到「管理员暂时兼任」。
 router.get("/approver", A.authRequired, adminRequired, (req, res) => {
-  const a = A.approver();
+  const a = C.approver(req.company.id);
   res.json({
     approver: a ? { id: a.id, name: a.name } : null,
-    staff: users.active().map((u) => ({ id: u.id, name: u.name, roleLabel: A.roleLabel(u) }))
+    staff: C.membersOf(req.company.id).map((u) => ({ id: u.id, name: u.name, roleLabel: A.roleLabel(u) }))
   });
 });
 
 router.put("/approver", A.authRequired, adminRequired, (req, res) => {
+  const cid = req.company.id;
   const id = String((req.body || {}).userId || "").trim();
   let u = null;
   if (id) {
     u = users.byId(id);
-    if (!u || u.deleted) throw bad("这个员工不存在或已经离职了");
+    if (!u || u.deleted || !C.isMember(u, cid)) throw bad("这个员工不存在、已经离职了，或者不在本公司");
   }
-  const before = A.approver();
+  const before = C.approver(cid);
   const beforeId = before ? before.id : "";
   if (beforeId === id) return res.json({ approver: u ? { id: u.id, name: u.name } : null });
-  A.setApprover(id);
+  C.setApprover(cid, id);
   const whoNow = u ? u.name : req.user.name;
   if (u && u.id !== req.user.id) {
     notify([u.id], `${req.user.name} 任命你为报销审批人，以后由你审批和确认报销`, null,
-      { title: "你成了报销审批人", url: "/?v=approve", tag: "bx-approver" });
+      { title: "你成了报销审批人", url: "/?v=approve", tag: "bx-approver" }, cid);
   }
   if (before && beforeId !== req.user.id && beforeId !== id) {
     notify([beforeId], `报销审批人已改为 ${whoNow}，你不再负责审批`, null,
-      { title: "审批权限有变动", url: "/?v=home", tag: "bx-approver" });
+      { title: "审批权限有变动", url: "/?v=home", tag: "bx-approver" }, cid);
   }
   res.json({ approver: u ? { id: u.id, name: u.name } : null });
 });
 
-/* ---------------- 员工管理（管理员 + 审批人） ----------------
- * 本系统自己维护员工账号，不再共用跟单系统的库；手机号、岗位都在这里填/改，密码新增时默认 123456
- * （员工自己登录后在「我的 → 修改密码」改）。岗位只能从已有的定义里选（当初从跟单系统搬过来的那份，
- * 或者以后自己加的管理员账号）。删除是标记离职，不是真的删这行——报销记录上还是照样显示得出名字；
- * 删掉之后这个人从列表里直接消失（登不了，也不会出现在审批人候选名单里）。 */
-const DEFAULT_PASSWORD = "123456";
-const staffPublic = (u) => ({ id: u.id, name: u.name, phone: u.phone, role: u.role, roleLabel: A.roleLabel(u) });
-
-router.get("/staff", A.authRequired, staffManagerRequired, (req, res) => {
-  res.json({ roles: users.roles(), list: users.all().filter((u) => !u.deleted).map(staffPublic) });
-});
-
-// 新增和编辑共用：姓名、手机号、岗位；手机号不能跟别的在职员工撞（selfId 是正在编辑的人自己）
-function parseStaffBody(body, selfId) {
-  const b = body || {};
-  const name = String(b.name || "").trim().slice(0, 40);
-  const phone = String(b.phone || "").trim();
-  const role = String(b.role || "").trim();
-  if (!name) throw bad("请填写姓名");
-  if (!PHONE_RE.test(phone)) throw bad("手机号格式不对");
-  if (role !== "admin" && !users.roles().some((r) => r.k === role)) throw bad("请选择岗位");
-  const dup = users.byPhone(phone);
-  if (dup && dup.id !== selfId) throw bad(selfId ? "这个手机号已经是别的员工了" : "这个手机号已经是员工了");
-  return { name, phone, role };
-}
-
-router.post("/staff", A.authRequired, staffManagerRequired, (req, res) => {
-  const f = parseStaffBody(req.body);
-  const u = users.create(Object.assign(f, { password_hash: A.hashPassword(DEFAULT_PASSWORD) }));
-  res.json({ user: staffPublic(u) });
-});
-
-router.put("/staff/:id", A.authRequired, staffManagerRequired, (req, res) => {
-  const target = users.byId(req.params.id);
-  if (!target) throw bad("这个员工不存在");
-  const f = parseStaffBody(req.body, target.id);
-  const password = String((req.body || {}).password || "");
-  if (password && password.length < 6) throw bad("密码至少 6 位");
-  const u = users.update(target.id, Object.assign(f, { password_hash: password ? A.hashPassword(password) : null }));
-  res.json({ user: staffPublic(u) });
-});
-
-router.delete("/staff/:id", A.authRequired, staffManagerRequired, (req, res) => {
-  const target = users.byId(req.params.id);
-  if (!target) throw bad("这个员工不存在");
-  if (target.id === req.user.id) throw bad("不能删除自己");
-  const u = users.remove(target.id);
-  res.json({ user: staffPublic(u) });
-});
+/* ---------------- 员工管理（管理员 + 审批人）：在 staff.js ---------------- */
+router.use(require("./staff"));
 
 /* ---------------- 发票上传 ----------------
  * 跟跟单系统一样只收图片：选完就逐张上传（前端已压到长边 2000px），表单里显示进度、失败可重试。
@@ -358,11 +325,11 @@ function parseClaimBody(req) {
   return { category, cents, spentOn, reason };
 }
 
-// 审批人自己提交的报销直接算通过（管理员自己垫付的费用），其他人的提交给所有审批人
-function notifySubmitted(me, f, claimId, edited) {
-  notify(approverIds().filter((id) => id !== me.id),
+// 审批人自己提交的报销直接算通过（管理员自己垫付的费用），其他人的提交给这个公司的审批人
+function notifySubmitted(me, f, claimId, cid, edited) {
+  notify(approverIds(cid).filter((id) => id !== me.id),
     `${me.name} ${edited || "提交了"}报销：${f.category} ${money(f.cents)}，等待审批`, claimId,
-    { title: "新的报销待审批", url: "/?v=approve", tag: "bx-" + claimId });
+    { title: "新的报销待审批", url: "/?v=approve", tag: "bx-" + claimId }, cid);
 }
 
 router.post("/claims", A.authRequired, (req, res) => {
@@ -370,28 +337,29 @@ router.post("/claims", A.authRequired, (req, res) => {
   const f = parseClaimBody(req);
   const { files, staged } = pickFiles(me, (req.body || {}).files || [], []);
   const id = uid();
-  const self = A.isApprover(me);
+  const cid = req.company.id;
+  const self = A.isApprover(me, cid);
   const now = Date.now();
   saveWithStaged(id, staged, true, () => {
-    db.prepare(`INSERT INTO claims(id,user_id,user_name,approver_id,approver_name,category,amount_cents,spent_on,reason,files,status,created_at,decided_at,updated_at)
-      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
-      .run(id, me.id, me.name, self ? me.id : "", self ? me.name : "", f.category, f.cents, f.spentOn, f.reason,
+    db.prepare(`INSERT INTO claims(id,company_id,user_id,user_name,approver_id,approver_name,category,amount_cents,spent_on,reason,files,status,created_at,decided_at,updated_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+      .run(id, cid, me.id, me.name, self ? me.id : "", self ? me.name : "", f.category, f.cents, f.spentOn, f.reason,
         JSON.stringify(files), self ? "approved" : "pending", now, self ? now : null, now);
   });
-  if (!self) notifySubmitted(me, f, id);
+  if (!self) notifySubmitted(me, f, id, cid);
   res.json({ claim: claimPublic(getClaim(id), me) });
 });
 
 router.put("/claims/:id", A.authRequired, (req, res) => {
   const me = req.user;
   const r = getClaim(req.params.id);
-  if (!r || !isOwner(me, r)) throw bad("报销单不存在", 404);
+  if (!r || !isOwner(me, r) || r.company_id !== req.company.id) throw bad("报销单不存在", 404);
   if (!canEdit(me, r)) throw bad("已通过或已报销的单子不能再修改");
   const f = parseClaimBody(req);
   // files 必须是完整清单：没带或格式不对就整个拒绝，不能当成"全部删掉"
   const old = filesOf(r);
   const { files, staged } = pickFiles(me, (req.body || {}).files, old);
-  const self = A.isApprover(me);
+  const self = A.isApprover(me, r.company_id);
   const v = nextVersion(r);
   saveWithStaged(r.id, staged, false, () => {
     db.prepare(`UPDATE claims SET approver_id=?, approver_name=?, category=?, amount_cents=?, spent_on=?, reason=?, files=?,
@@ -402,7 +370,7 @@ router.put("/claims/:id", A.authRequired, (req, res) => {
   // 数据库更新成功之后才删掉被移除的旧文件
   const keep = new Set(files.map((x) => x.id));
   for (const x of old) if (!keep.has(x.id)) try { fs.rmSync(path.join(claimDir(r.id), x.id), { force: true }); } catch (e) { }
-  if (!self) notifySubmitted(me, f, r.id, r.status === "rejected" ? "修改后重新提交了" : "修改了");
+  if (!self) notifySubmitted(me, f, r.id, r.company_id, r.status === "rejected" ? "修改后重新提交了" : "修改了");
   res.json({ claim: claimPublic(getClaim(r.id), me) });
 });
 
@@ -418,7 +386,7 @@ const removeClaimFiles = (ids) => ids.forEach((id) => {
 });
 
 router.delete("/claims/:id", A.authRequired, (req, res) => {
-  const r = visibleClaim(req.user, req.params.id);
+  const r = visibleClaim(req, req.params.id);
   if (!canDelete(req.user, r)) throw bad("已通过或已报销的单子不能删除");
   tx(() => removeClaims([r.id]));
   removeClaimFiles([r.id]);
@@ -427,21 +395,23 @@ router.delete("/claims/:id", A.authRequired, (req, res) => {
 
 /* ---------------- 查询 ---------------- */
 router.get("/claims/mine", A.authRequired, (req, res) => {
-  const rows = db.prepare("SELECT * FROM claims WHERE user_id=? ORDER BY spent_on DESC, created_at DESC").all(req.user.id);
+  const rows = db.prepare("SELECT * FROM claims WHERE user_id=? AND company_id=? ORDER BY spent_on DESC, created_at DESC")
+    .all(req.user.id, req.company.id);
   res.json({ list: rows.map((r) => claimPublic(r, req.user)) });
 });
 
 // 审批页（审批人 + 管理员只读）：tab=pending 所有待审批的（先提交的在前）；tab=done 已处理的
 router.get("/claims/approvals", A.authRequired, approvalViewRequired, (req, res) => {
   const pending = req.query.tab !== "done";
+  const cid = req.company.id;
   const rows = pending
-    ? db.prepare("SELECT * FROM claims WHERE status='pending' ORDER BY created_at ASC").all()
-    : db.prepare("SELECT * FROM claims WHERE status<>'pending' ORDER BY decided_at DESC LIMIT 200").all();
+    ? db.prepare("SELECT * FROM claims WHERE company_id=? AND status='pending' ORDER BY created_at ASC").all(cid)
+    : db.prepare("SELECT * FROM claims WHERE company_id=? AND status<>'pending' ORDER BY decided_at DESC LIMIT 200").all(cid);
   res.json({ list: rows.map((r) => claimPublic(r, req.user)) });
 });
 
 router.get("/claims/:id", A.authRequired, (req, res) => {
-  const r = visibleClaim(req.user, req.params.id);
+  const r = visibleClaim(req, req.params.id);
   res.json({ claim: claimPublic(r, req.user) });
 });
 
@@ -461,7 +431,7 @@ function decide(me, r, status, opts) {
   if (r.user_id !== me.id) {
     const ok = status === "approved";
     notify([r.user_id], `你的报销 ${r.category} ${money(r.amount_cents)} ${ok ? `已通过（${me.name}）` : `被驳回${reason ? "：" + reason : ""}`}`, r.id,
-      { title: ok ? "报销已通过" : "报销被驳回", url: "/?v=home", tag: "bx-" + r.id });
+      { title: ok ? "报销已通过" : "报销被驳回", url: "/?v=home", tag: "bx-" + r.id }, r.company_id);
   }
   return true;
 }
@@ -472,7 +442,7 @@ router.post("/claims/approve-batch", A.authRequired, approverRequired, (req, res
   const skipped = [];
   for (const it of items) {
     const r = getClaim(it && it.id);
-    if (!r || r.status !== "pending") continue;
+    if (!r || r.status !== "pending" || r.company_id !== req.company.id) continue;
     try { if (decide(req.user, r, "approved", { version: it.version })) count++; }
     catch (e) { if (e.status !== 409) throw e; skipped.push(r.id); }
   }
@@ -480,13 +450,13 @@ router.post("/claims/approve-batch", A.authRequired, approverRequired, (req, res
 });
 
 router.post("/claims/:id/approve", A.authRequired, (req, res) => {
-  const r = visibleClaim(req.user, req.params.id);
+  const r = visibleClaim(req, req.params.id);
   decide(req.user, r, "approved", { version: (req.body || {}).version });
   res.json({ claim: claimPublic(getClaim(r.id), req.user) });
 });
 
 router.post("/claims/:id/reject", A.authRequired, (req, res) => {
-  const r = visibleClaim(req.user, req.params.id);
+  const r = visibleClaim(req, req.params.id);
   decide(req.user, r, "rejected", { reason: String((req.body || {}).reason || "").trim().slice(0, 200) });
   res.json({ claim: claimPublic(getClaim(r.id), req.user) });
 });
@@ -496,14 +466,15 @@ router.get("/stats", A.authRequired, approvalViewRequired, (req, res) => {
   const me = req.user;
   const q = req.query.month;
   const month = typeof q === "string" && /^\d{4}-\d{2}$/.test(q) ? q : "";
+  const cid = req.company.id;
   const monthSql = month ? " AND substr(spent_on,1,7) = ?" : "";
-  const monthArgs = month ? [month] : [];
+  const monthArgs = month ? [cid, month] : [cid];
 
-  const months = db.prepare("SELECT DISTINCT substr(spent_on,1,7) m FROM claims WHERE status='approved' ORDER BY m DESC")
-    .all().map((x) => x.m);
-  const rows = db.prepare(`SELECT * FROM claims WHERE status='approved'${monthSql} ORDER BY spent_on ASC, created_at ASC`)
+  const months = db.prepare("SELECT DISTINCT substr(spent_on,1,7) m FROM claims WHERE company_id=? AND status='approved' ORDER BY m DESC")
+    .all(cid).map((x) => x.m);
+  const rows = db.prepare(`SELECT * FROM claims WHERE company_id=? AND status='approved'${monthSql} ORDER BY spent_on ASC, created_at ASC`)
     .all(...monthArgs);
-  const pend = db.prepare(`SELECT COUNT(*) c, COALESCE(SUM(amount_cents),0) s FROM claims WHERE status='pending'${monthSql}`)
+  const pend = db.prepare(`SELECT COUNT(*) c, COALESCE(SUM(amount_cents),0) s FROM claims WHERE company_id=? AND status='pending'${monthSql}`)
     .get(...monthArgs);
 
   const people = new Map(), cats = new Map();
@@ -532,9 +503,9 @@ router.post("/export", A.authRequired, approverRequired, async (req, res, next) 
   try {
     const ids = idList((req.body || {}).ids);
     if (!ids.length) throw bad("没有要导出的单子");
-    const rows = db.prepare(`SELECT * FROM claims WHERE id IN (${inList(ids)})`).all(...ids).filter(settleable);
+    const rows = db.prepare(`SELECT * FROM claims WHERE company_id=? AND id IN (${inList(ids)})`).all(req.company.id, ...ids).filter(settleable);
     if (!rows.length) throw bad("这些单子已经报销或还没通过审批");
-    const out = await buildExport(rows);
+    const out = await buildExport(rows, req.company.short);
     res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
     res.setHeader("Content-Disposition", `attachment; filename="baoxiao.xlsx"; filename*=UTF-8''${encodeURIComponent(out.filename)}`);
     res.setHeader("Cache-Control", "no-store");
@@ -549,7 +520,9 @@ router.post("/settle", A.authRequired, approverRequired, (req, res) => {
   const items = Array.isArray((req.body || {}).items) ? req.body.items.slice(0, 5000) : [];
   const ids = idList(items.map((it) => it && it.id));
   if (!ids.length) throw bad("没有选中要报销的单子");
-  const rows = db.prepare(`SELECT * FROM claims WHERE id IN (${inList(ids)})`).all(...ids);
+  // 只认当前公司的单：别的公司的单在这里查不到，下面就按「对不上」整批拒绝
+  const cid = req.company.id;
+  const rows = db.prepare(`SELECT * FROM claims WHERE company_id=? AND id IN (${inList(ids)})`).all(cid, ...ids);
   const byId = new Map(rows.map((r) => [r.id, r]));
   for (const it of items) {
     const r = byId.get(String(it && it.id));
@@ -571,28 +544,29 @@ router.post("/settle", A.authRequired, approverRequired, (req, res) => {
       db.prepare("UPDATE claims SET status='settled', settled_at=?, settlement_id=?, updated_at=? WHERE id=?")
         .run(now, sid, nextVersion(r), r.id);
     }
-    db.prepare("INSERT INTO settlements(id,settled_by,settled_by_name,payees,claim_count,amount_cents,created_at) VALUES(?,?,?,?,?,?,?)")
-      .run(sid, me.id, me.name, [...byUser.values()].map((p) => p.name).join("、").slice(0, 1000), rows.length, cents, now);
+    db.prepare("INSERT INTO settlements(id,company_id,settled_by,settled_by_name,payees,claim_count,amount_cents,created_at) VALUES(?,?,?,?,?,?,?,?)")
+      .run(sid, cid, me.id, me.name, [...byUser.values()].map((p) => p.name).join("、").slice(0, 1000), rows.length, cents, now);
   });
   for (const [userId, p] of byUser) {
     if (userId === me.id) continue;
     notify([userId], `你的 ${p.count} 笔报销共 ${money(p.cents)} 已报销（${me.name}）`, null,
-      { title: "报销已到账", url: "/?v=home", tag: "bx-settle" });
+      { title: "报销已到账", url: "/?v=home", tag: "bx-settle" }, cid);
   }
   res.json({ id: sid, count: rows.length, amount: cents, files: rows.reduce((s, r) => s + filesOf(r).length, 0) });
 });
 
 router.get("/settlements", A.authRequired, approvalViewRequired, (req, res) => {
   const rows = db.prepare(`SELECT s.*, (SELECT COUNT(*) FROM claims c WHERE c.settlement_id = s.id) kept
-    FROM settlements s ORDER BY s.created_at DESC LIMIT 30`).all();
+    FROM settlements s WHERE s.company_id = ? ORDER BY s.created_at DESC LIMIT 30`).all(req.company.id);
   res.json({
     list: rows.map((r) => ({ id: r.id, by: r.settled_by_name, payees: r.payees, count: r.claim_count, amount: r.amount_cents,
       createdAt: r.created_at, kept: r.kept }))
   });
 });
 
-function getSettlement(id) {
-  const s = db.prepare("SELECT * FROM settlements WHERE id = ?").get(String(id || ""));
+// 当前公司的结清记录；别的公司的当作不存在
+function getSettlement(id, cid) {
+  const s = db.prepare("SELECT * FROM settlements WHERE id = ? AND company_id = ?").get(String(id || ""), cid);
   if (!s) throw bad("结清记录不存在", 404);
   return s;
 }
@@ -600,7 +574,7 @@ const keptIds = (s) => db.prepare("SELECT id FROM claims WHERE settlement_id=? A
 
 // 删除一次报销里保留下来的记录和发票图片（结清记录那一行汇总仍然留着）
 router.post("/settlements/:id/purge", A.authRequired, approverRequired, (req, res) => {
-  const ids = keptIds(getSettlement(req.params.id));
+  const ids = keptIds(getSettlement(req.params.id, req.company.id));
   tx(() => removeClaims(ids));
   removeClaimFiles(ids);
   res.json({ count: ids.length });
@@ -608,7 +582,7 @@ router.post("/settlements/:id/purge", A.authRequired, approverRequired, (req, re
 
 // 删除结清记录这一行；这次报销还保留着的记录和发票图片一起删掉
 router.delete("/settlements/:id", A.authRequired, approverRequired, (req, res) => {
-  const s = getSettlement(req.params.id);
+  const s = getSettlement(req.params.id, req.company.id);
   const ids = keptIds(s);
   tx(() => {
     removeClaims(ids);
@@ -634,12 +608,14 @@ router.get("/files/:claimId/:fileId", (req, res) => {
 });
 
 /* ---------------- 通知 ---------------- */
+// 通知按公司分开：只看当前公司的（另一个公司的未读数在 /me 的 companies 里，切换入口上提醒）
 router.get("/notifications", A.authRequired, (req, res) => {
-  const rows = db.prepare("SELECT * FROM notifications WHERE user_id=? ORDER BY created_at DESC LIMIT 60").all(req.user.id);
+  const rows = db.prepare("SELECT * FROM notifications WHERE user_id=? AND company_id=? ORDER BY created_at DESC LIMIT 60")
+    .all(req.user.id, req.company.id);
   res.json({ list: rows.map((n) => ({ id: n.id, text: n.text, claimId: n.claim_id, createdAt: n.created_at, read: !!n.read_at })) });
 });
 router.post("/notifications/read-all", A.authRequired, (req, res) => {
-  db.prepare("UPDATE notifications SET read_at=? WHERE user_id=? AND read_at IS NULL").run(Date.now(), req.user.id);
+  db.prepare("UPDATE notifications SET read_at=? WHERE user_id=? AND company_id=? AND read_at IS NULL").run(Date.now(), req.user.id, req.company.id);
   res.json({ ok: true });
 });
 router.post("/notifications/:id/read", A.authRequired, (req, res) => {

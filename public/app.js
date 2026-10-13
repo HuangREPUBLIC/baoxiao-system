@@ -7,12 +7,14 @@
  * 权限以服务端为准，这里只负责隐藏没权限的入口。
  * 登录：手机号 + 密码，账号是本系统自己的（管理员/审批人在「我的 → 新增员工」里加）；token 存 localStorage，不过期。
  * 为了照顾老手机内核，不用可选链 ?. 和 ?? 这类新语法。
+ * 多公司（总部 + 宝坻分部）的切换、选公司页、公司标签在 company.js（先于本文件加载），每个请求都带当前公司。
  */
 
 /* ================= 常量 ================= */
 const TOKEN_KEY = "bx_token";
 const PUSH_TIP_KEY = "bx_push_tip_off";
-const COMPANY_NAME = "天津锦利国际贸易有限公司";
+// 登录前还不知道人属于哪个公司，登录页只写集团名；登录后显示当前公司（state.company）
+const COMPANY_NAME = "天津锦利";
 const APP_NAME = "费用报销";
 
 // 类别和它的固定颜色：列表图标、统计彩条、图例都用这一个颜色，前后对得上
@@ -35,6 +37,8 @@ let state = {
   token: lsGet(TOKEN_KEY),
   // canView：看得到审批/统计（审批人 + 管理员 + 主管）；canAct：能真的审批、确认已报销（只有审批人）
   me: null, counts: { toApprove: 0, unread: 0 }, canView: false, canAct: false, approver: null,
+  // 当前公司、他所属的全部公司（各带待批/未读数）；needPick：新登录且属于多个公司，先选公司
+  company: null, companies: null, needPick: false,
   mine: null, mineFilter: "all",
   approvals: { tab: "pending", list: null },
   stats: { month: "", data: null, open: {} }, settlements: null,
@@ -44,7 +48,7 @@ let state = {
   lastExport: null, staffList: null
 };
 const TOP_VIEWS = ["home", "approve", "stats", "mine"];
-// 当前审批人的名字（管理员还没任命时由管理员自己审批）
+// 当前公司审批人的名字（管理员还没任命时由管理员自己审批）
 const approverName = () => (state.approver ? state.approver.name : "管理员");
 let route = { v: "home", id: null };
 let backStack = [];           // 子页面（记一笔/详情/通知）的返回栈
@@ -143,6 +147,8 @@ const ICONS = {
   download: `<path d="M12 4v11M7.5 10.5 12 15l4.5-4.5"/><path d="M5 19.5h14"/>`,
   retry: `<path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 5v6h-6"/>`,
   chev: `<path d="M9.5 6l6 6-6 6"/>`,
+  down: `<path d="M6.5 9.5 12 15l5.5-5.5"/>`,
+  building: `<path d="M4.5 20.5V5a1 1 0 0 1 1-1h8a1 1 0 0 1 1 1v15.5M14.5 9.5h4a1 1 0 0 1 1 1v10M3 20.5h18"/><path d="M8 8h3M8 11.5h3M8 15h3"/>`,
   back: `<path d="M14.5 5.5 8 12l6.5 6.5"/>`,
   install: `<rect x="7" y="2.5" width="10" height="19" rx="2.2"/><path d="M12 7.5v7M9 11.5l3 3 3-3"/>`,
   car: `<path d="M3.5 15.5v-3l2-5a1.5 1.5 0 0 1 1.4-1h10.2a1.5 1.5 0 0 1 1.4 1l2 5v3a1 1 0 0 1-1 1h-15a1 1 0 0 1-1-1z"/><path d="M3.5 12.5h17"/><circle cx="7.5" cy="16.5" r="1.8"/><circle cx="16.5" cy="16.5" r="1.8"/>`,
@@ -165,7 +171,7 @@ const APP_LOGO = `<svg viewBox="0 0 512 512" fill="none" xmlns="http://www.w3.or
 
 /* ================= API ================= */
 async function api(method, path, body) {
-  const headers = {};
+  const headers = companyHeader();
   if (state.token) headers.Authorization = "Bearer " + state.token;
   const opts = { method, headers };
   if (body !== undefined) { headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(body); }
@@ -686,7 +692,7 @@ function renderModal() {
     ${o.input ? `<textarea class="in m-input" id="m-input" rows="2" maxlength="200" placeholder="${esc(o.placeholder || "")}"></textarea>` : ""}
     <div class="m-actions">
       <button class="btn ghost" onclick="A.modalCancel()">${esc(o.cancelText || "取消")}</button>
-      <button class="btn ${o.danger ? "danger" : ""}" id="m-ok" onclick="A.modalOk()">${esc(o.okText || "确定")}</button>
+      ${o.noOk ? "" : `<button class="btn ${o.danger ? "danger" : ""}" id="m-ok" onclick="A.modalOk()">${esc(o.okText || "确定")}</button>`}
     </div></div>`;
   mask.onclick = e => { if (e.target === mask && !o.sticky) A.modalCancel(); };
   mask.classList.add("show");
@@ -788,9 +794,10 @@ function title() {
 }
 function render() {
   const app = $("app");
-  document.body.classList.toggle("authed", !!me() && !showWelcome);
+  document.body.classList.toggle("authed", !!me() && !showWelcome && !state.needPick);
   if (showWelcome) { app.innerHTML = vWelcome(); return; }
   if (!me()) { document.body.classList.remove("hide-tabbar"); app.innerHTML = vLogin(); return; }
+  if (state.needPick) { app.innerHTML = vPickCompany(); return; }
   if (route.v === "form" && $("f-amount")) A.syncForm();     // 重绘前先把表单里正在填的内容收回 state
   const sub = TOP_VIEWS.indexOf(route.v) < 0;
   document.body.classList.toggle("hide-tabbar", sub);
@@ -801,7 +808,7 @@ function render() {
   app.innerHTML = `${sidebarHtml()}
     <header class="navbar"><div class="navbar-in">
       <div class="nav-slot">${sub ? `<button class="nav-btn" onclick="goBack()" aria-label="返回">${icon("back")}<span>返回</span></button>` : ""}</div>
-      <h1 class="nav-title">${esc(title())}</h1>
+      <div class="nav-mid"><h1 class="nav-title">${esc(title())}</h1>${companyChipHtml()}</div>
       <div class="nav-slot right">${rightSlot}</div>
     </div></header>
     <main class="page page-${route.v}">${(views[route.v] || vHome)()}</main>
@@ -820,7 +827,7 @@ function tabbarHtml() {
   const html = tabs.map(t => {
     const v = t[0];
     const badge = v === "approve" && state.counts.toApprove ? `<span class="badge">${cap99(state.counts.toApprove)}</span>`
-      : v === "mine" && state.counts.unread ? `<span class="dot"></span>` : "";
+      : v === "mine" && (state.counts.unread || otherCompanyAlert()) ? `<span class="dot"></span>` : "";
     return `<button class="tab ${route.v === v ? "on" : ""}" onclick="go('${v}')"><span class="ti">${icon(t[2])}${badge}</span><span>${t[1]}</span></button>`;
   });
   html.splice(tabs.length / 2, 0, `<button class="tab-add" onclick="A.newClaim()" aria-label="记一笔"><span>${icon("plus")}</span></button>`);
@@ -833,8 +840,14 @@ function sidebarHtml() {
   if (state.canView) items.push(["approve", "审批", "approve"], ["stats", "月底统计", "stats"]);
   items.push(["notifs", "通知", "bell"], ["mine", "我的", "mine"]);
   const active = (TOP_VIEWS.indexOf(route.v) >= 0 || route.v === "notifs") ? route.v : ((backStack[0] || {}).v || "home");
+  // 顶上的品牌区显示当前公司；属于多个公司时可以点，弹出切换列表（跟 Slack 一样放左上角）
+  const co = state.company ? state.company.name : COMPANY_NAME;
+  const brand = multiCompany()
+    ? `<button class="dsb-brand switchable" onclick="A.pickCompany()" aria-label="当前公司 ${esc(state.company.short)}，点击切换"><div class="dsb-logo">${APP_LOGO}</div>
+        <div class="dsb-brand-main"><div class="dsb-name">${APP_NAME}</div><div class="dsb-co">${esc(state.company.short)}${icon("down")}</div></div>${otherCompanyAlert() ? `<span class="dot"></span>` : ""}</button>`
+    : `<div class="dsb-brand"><div class="dsb-logo">${APP_LOGO}</div><div><div class="dsb-name">${APP_NAME}</div><div class="dsb-co">${esc(co)}</div></div></div>`;
   return `<nav class="dsidebar">
-    <div class="dsb-brand"><div class="dsb-logo">${APP_LOGO}</div><div><div class="dsb-name">${APP_NAME}</div><div class="dsb-co">${COMPANY_NAME}</div></div></div>
+    ${brand}
     <button class="btn dsb-new" onclick="A.newClaim()">${icon("plus")}记一笔</button>
     <div class="dsb-nav">${items.map(t => {
       const n = t[0] === "approve" ? state.counts.toApprove : t[0] === "notifs" ? state.counts.unread : 0;
@@ -940,7 +953,7 @@ function vHome() {
 }
 
 /* ================= 记一笔 / 修改 ================= */
-// 审批人由管理员任命，全公司一个，提交时不用选
+// 审批人由管理员任命，每个公司一个，提交时不用选（属于多个公司的人，表单顶上写着提交到哪个公司）
 function newForm() {
   return { id: null, category: "", amount: "", spentOn: todayStr(), reason: "", files: [] };
 }
@@ -949,6 +962,7 @@ function vForm() {
   if (!f) return loadingHtml();
   const n = f.files.length + photoPending.length;
   return `<div class="form-wrap">
+    ${formCompanyHtml()}
     <section class="card amount-card">
       <label class="amount-label" for="f-amount">金额（元）</label>
       <div class="amount-box"><span class="amount-cur">¥</span>
@@ -1167,6 +1181,9 @@ function vMine() {
   return `<section class="card profile"><span class="avatar lg">${esc(initials(m.name))}</span>
       <div><div class="pf-name">${esc(m.name)}</div><div class="pf-sub">${esc(m.roleLabel || "")}${m.roleLabel ? " · " : ""}${esc(m.phone)}</div></div></section>
     <section class="group"><div class="card">
+      ${multiCompany() ? row("building", "#167A4C", "切换公司", "",
+        `${otherCompanyAlert() ? `<span class="dot-inline"></span>` : ""}<span class="row-value">${esc(state.company.short)}</span><span class="chev">${icon("chev")}</span>`,
+        "A.pickCompany()") : ""}
       ${row("bell", "#167A4C", "通知", "", `${unread ? `<span class="badge">${cap99(unread)}</span>` : ""}<span class="chev">${icon("chev")}</span>`, "go('notifs')")}
       ${push}
       ${isStandalone() ? "" : row("install", "#34C759", isMobileDevice() ? "安装到手机" : "安装到电脑", "像 App 一样从桌面打开", `<span class="chev">${icon("chev")}</span>`, "A.install()")}
@@ -1189,15 +1206,24 @@ function vStaffList() {
   const d = state.staffList;
   if (!d) return loadingHtml();
   if (!d.list.length) return emptyHtml("staff", "还没有员工", "点右上角「+」加第一个");
-  return `<div class="card">${d.list.map((u) => `<div class="row-item">
-    <button class="tap" onclick="A.editStaff('${u.id}')" aria-label="编辑 ${esc(u.name)}"
-      style="display:flex;align-items:center;gap:12px;flex:1;min-width:0;cursor:pointer;background:none;border:0;padding:0;margin:0;text-align:left;font:inherit;color:inherit">
-      <span class="row-ic" style="background:#0A84FF">${icon("staff")}</span>
+  // 管理员能看到每个人属于哪些公司。u.canEdit 是服务端说的能不能改他的账号（还属于别的公司的人只有管理员能改）；
+  // 删除 = 移出本公司，谁都能做，只是审批人碰不了管理员账号
+  const coNames = (u) => d.canAssign && d.companies.length > 1 && u.role !== "admin"
+    ? " · " + d.companies.filter(c => u.companyIds.indexOf(c.id) >= 0).map(c => c.short).join("、") : "";
+  return `<div class="card">${d.list.map((u) => {
+    const main = `<span class="row-ic" style="background:#0A84FF">${icon("staff")}</span>
       <div class="row-main"><div class="row-label">${esc(u.name)}</div>
-        <div class="row-sub">${esc(u.roleLabel || "")} · ${esc(u.phone)}</div></div>
-    </button>
-    <button class="icon-btn row-del" onclick="A.removeStaff('${u.id}')" aria-label="删除 ${esc(u.name)}">${icon("trash")}</button>
-  </div>`).join("")}</div>`;
+        <div class="row-sub">${esc(u.roleLabel || "")} · ${esc(u.phone)}${esc(coNames(u))}</div></div>`;
+    const body = u.canEdit
+      ? `<button class="tap" onclick="A.editStaff('${u.id}')" aria-label="编辑 ${esc(u.name)}"
+      style="display:flex;align-items:center;gap:12px;flex:1;min-width:0;cursor:pointer;background:none;border:0;padding:0;margin:0;text-align:left;font:inherit;color:inherit">
+      ${main}
+    </button>`
+      : `<div style="display:flex;align-items:center;gap:12px;flex:1;min-width:0">${main}</div>`;
+    const del = me().isAdmin || u.role !== "admin"
+      ? `<button class="icon-btn row-del" onclick="A.removeStaff('${u.id}')" aria-label="删除 ${esc(u.name)}">${icon("trash")}</button>` : "";
+    return `<div class="row-item">${body}${del}</div>`;
+  }).join("")}</div>`;
 }
 
 /* ================= 系统推送 ================= */
@@ -1217,19 +1243,24 @@ async function refreshPushState() {
 }
 
 /* ================= 轮询角标 ================= */
-function applyMe(r) {
+// sent：这次 /me 请求带的公司。返回 true 表示当前公司被服务端改掉了（刚被移出原来的公司），调用方要重新加载页面
+function applyMe(r, sent) {
   state.me = r.user; state.counts = r.counts;
   state.canView = !!r.canView; state.canAct = !!r.canAct; state.approver = r.approver || null;
+  return applyCompany(r, sent);
 }
 async function refreshCounts() {
   if (!state.token || document.hidden) return;
   try {
+    const sent = companyId();
     const r = await api("GET", "/me");
+    if (companyId() !== sent) return;      // 请求期间切了公司：这份是上一个公司的结果，丢掉
     const changed = r.counts.toApprove !== state.counts.toApprove || r.counts.unread !== state.counts.unread
       || !!r.canView !== state.canView || !!r.canAct !== state.canAct
-      || (r.approver ? r.approver.id : "") !== (state.approver ? state.approver.id : "");
-    applyMe(r);
-    if (!changed || modalState) return;
+      || (r.approver ? r.approver.id : "") !== (state.approver ? state.approver.id : "")
+      || JSON.stringify(r.companies) !== JSON.stringify(state.companies);
+    if (applyMe(r, sent)) { resetCompanyData(); go(TOP_VIEWS.indexOf(route.v) >= 0 ? route.v : "home"); return; }
+    if (!changed || modalState || state.needPick) return;
     if (route.v === "approve" && state.approvals.tab === "pending") await loadView("approve").catch(() => { });
     if (route.v !== "form") render();           // 正在填表时不重绘，免得打断输入
   } catch (e) { }
@@ -1249,10 +1280,11 @@ const A = {
       const r = await api("POST", "/login", { phone: phone.trim(), password: pass });
       state.token = r.token; lsSet(TOKEN_KEY, r.token);
       showWelcome = true; render();
+      lsSet(COMPANY_KEY, null);       // 新登录：属于多个公司的先选一次，只属于一个的直接进
       const res = await Promise.all([api("GET", "/me"), sleep(700)]);
-      applyMe(res[0]);
+      applyMe(res[0], "");
       showWelcome = false; startPoll(); refreshPushState();
-      go("home");
+      if (multiCompany()) { lsSet(PICK_KEY, "1"); state.needPick = true; render(); } else go("home");
     } catch (e) {
       showWelcome = false; render();
       toast(errMsg(e, "登录失败"));
@@ -1279,7 +1311,8 @@ const A = {
     state.approvals = { tab: "pending", list: null };
     state.stats = { month: "", data: null, open: {} };
     state.counts = { toApprove: 0, unread: 0 }; state.canView = false; state.canAct = false; state.approver = null; state.lastExport = null;
-    lsSet(TOKEN_KEY, null);
+    state.company = state.companies = state.staffList = null; state.needPick = false;
+    lsSet(TOKEN_KEY, null); lsSet(COMPANY_KEY, null); lsSet(PICK_KEY, null);
     backStack = []; route = { v: "home", id: null };
     closeModal(); if (lightbox) closeLightboxNow(0, 0, false);
     render();
@@ -1428,8 +1461,8 @@ const A = {
       <span class="pick-main"><span class="pick-name">${esc(name)}</span>${sub ? `<span class="pick-sub">${esc(sub)}</span>` : ""}</span></label>`;
     const list = [opt("", "先不任命", "由管理员自己审批")].concat(d.staff.map(u => opt(u.id, u.name, u.roleLabel))).join("");
     modal({
-      title: "谁负责审批报销？", okText: "保存",
-      html: `<div class="m-body">全公司只有一个审批人。被任命的人能审批、确认已报销；你以后只能查看。</div>
+      title: multiCompany() ? `谁负责审批${state.company.short}的报销？` : "谁负责审批报销？", okText: "保存",
+      html: `<div class="m-body">${multiCompany() ? "每个公司一个审批人，候选名单只有本公司的人" : "全公司只有一个审批人"}。被任命的人能审批、确认已报销；你以后只能查看。</div>
         <div class="pick-list">${list}</div>`,
       onOk: async () => {
         const el = document.querySelector('input[name="bx-ap"]:checked');
@@ -1462,18 +1495,21 @@ const A = {
     let d;
     try { d = await api("GET", "/staff"); }
     catch (e) { toast(errMsg(e, "打不开")); return; }
-    A.staffModal(null, d.roles);
+    A.staffModal(null, d);
   },
   editStaff(id) {
     const d = state.staffList;
     const u = d && d.list.find((x) => x.id === id);
     if (!u) { toast("没找到这个员工"); return; }
-    A.staffModal(u, d.roles);
+    A.staffModal(u, d);
   },
-  // u 为空是新增：初始密码固定 123456；编辑时多一个「新密码」，留空不改
-  staffModal(u, roles) {
+  // u 为空是新增：初始密码固定 123456；编辑时多一个「新密码」，留空不改。
+  // d 是 /staff 的返回：只有管理员（canAssign）能选「管理员」岗位、能勾所属公司（新增时默认勾当前公司）
+  staffModal(u, d) {
     const roleOpt = (k, label) => `<option value="${esc(k)}"${u && k === u.role ? " selected" : ""}>${esc(label)}</option>`;
-    const roleOpts = [roleOpt("admin", "管理员")].concat(roles.map(r => roleOpt(r.k, r.label))).join("");
+    const roleOpts = (d.canAssign ? [roleOpt("admin", "管理员")] : []).concat(d.roles.map(r => roleOpt(r.k, r.label))).join("");
+    const pickCos = d.canAssign && d.companies.length > 1;
+    const coOn = (c) => u ? u.companyIds.indexOf(c.id) >= 0 : c.id === state.company.id;
     modal({
       title: u ? "编辑员工" : "新增员工", okText: "保存",
       html: `${u ? "" : `<div class="m-body">填手机号、岗位，保存后立刻能登录，初始密码是 123456（员工自己登录后可以在「我的」里改）。</div>`}
@@ -1482,25 +1518,35 @@ const A = {
           <label class="field"><span>手机号</span><input class="in" id="st-phone" type="tel" inputmode="numeric" maxlength="11" autocomplete="off" value="${esc(u ? u.phone : "")}"></label>
           ${u ? `<label class="field"><span>新密码</span><input class="in" id="st-pw" type="password" maxlength="64" autocomplete="new-password" placeholder="不改就留空"></label>` : ""}
           <label class="field"><span>岗位</span><select class="in" id="st-role">${roleOpts}</select></label>
+          ${pickCos ? `<div class="field"><span>所属公司（管理员岗位不用勾，默认全部）</span><div class="co-checks">${d.companies.map(c =>
+            `<label class="co-check"><input type="checkbox" name="st-co" value="${c.id}"${coOn(c) ? " checked" : ""}>${esc(c.short)}</label>`).join("")}</div></div>` : ""}
         </div>`,
       onOk: async () => {
         const val = (k) => { const el = $(k); return el ? el.value.trim() : ""; };
         const body = { name: val("st-name"), phone: val("st-phone"), role: val("st-role") };
         if (u && val("st-pw")) body.password = val("st-pw");
+        if (pickCos) body.companies = Array.prototype.map.call(document.querySelectorAll('input[name="st-co"]:checked'), el => el.value);
         const r = await api(u ? "PUT" : "POST", u ? "/staff/" + u.id : "/staff", body);
-        toast(u ? `已保存 ${r.user.name}` : `已添加 ${r.user.name}（${r.user.roleLabel}），初始密码 123456`);
+        // 手机号原来就是别的公司的员工：服务端把他加进来，沿用原账号
+        const into = (body.companies || [state.company.id]).map(id => (d.companies.find(c => c.id === id) || state.company).short).join("、");
+        toast(r.joined ? `${r.user.name} 原来就有账号，已加入${into}，沿用原来的账号和密码`
+          : u ? `已保存 ${r.user.name}` : `已添加 ${r.user.name}（${r.user.roleLabel}），初始密码 123456`);
         if (route.v === "staffList") { state.staffList = await api("GET", "/staff"); render(); }
       }
     });
   },
+  // 删除 = 移出当前公司；他还属于别的公司就只是移出，一个都不剩才停用账号
   removeStaff(id) {
     const d = state.staffList;
     const u = d && d.list.find((x) => x.id === id);
+    const others = !!u && u.role !== "admin" && u.companyIds.length > 1;
     modal({
-      title: `删除员工${u ? " " + u.name : ""}？`, body: "删除后这个账号不能再登录；他提交过的报销记录还留着。", danger: true, okText: "删除",
+      title: others ? `把 ${u.name} 移出${state.company.short}？` : `删除员工${u ? " " + u.name : ""}？`,
+      body: others ? "他在其他公司的账号照常能用；在本公司提交过的报销记录还留着。" : "删除后这个账号不能再登录；他提交过的报销记录还留着。",
+      danger: true, okText: others ? "移出" : "删除",
       onOk: async () => {
-        await api("DELETE", "/staff/" + id);
-        toast("已删除");
+        const r = await api("DELETE", "/staff/" + id);
+        toast(r.deactivated ? "已删除" : "已移出" + state.company.short);
         state.staffList = await api("GET", "/staff"); render();
       }
     });
@@ -1627,7 +1673,7 @@ const A = {
     try {
       r = await fetch("/api/export", {
         method: "POST",
-        headers: { Authorization: "Bearer " + state.token, "Content-Type": "application/json" },
+        headers: Object.assign({ Authorization: "Bearer " + state.token, "Content-Type": "application/json" }, companyHeader()),
         body: JSON.stringify({ ids })
       });
     } catch (e) { return toast("网络不通，导出失败"); }
@@ -1731,6 +1777,7 @@ const A = {
 };
 
 /* ================= 启动 ================= */
+Object.assign(A, COMPANY_ACTIONS);       // 切换公司 / 选公司（company.js）
 window.go = go; window.goBack = goBack; window.A = A;
 window.addEventListener("beforeinstallprompt", (e) => { e.preventDefault(); deferredInstall = e; });
 window.addEventListener("appinstalled", () => { deferredInstall = null; toast("已安装到桌面"); });
@@ -1765,15 +1812,18 @@ document.addEventListener("keydown", (e) => {
 })();
 
 (async function boot() {
-  // 系统推送点进来会带 ?v=approve 之类的参数，决定进哪一页
+  // 系统推送点进来会带 ?v=approve&c=bd 之类的参数：c 是哪个公司的事（先切过去，服务端会核对属不属于），v 决定进哪一页
   let startV = "";
   try {
-    startV = new URLSearchParams(location.search).get("v") || "";
+    const q = new URLSearchParams(location.search);
+    startV = q.get("v") || "";
+    if (q.get("c") && state.token) lsSet(COMPANY_KEY, q.get("c"));
     if (location.search) history.replaceState(null, "", "/");
   } catch (e) { }
   if (state.token) {
     showWelcome = true; render();
-    const p = api("GET", "/me").then(applyMe).catch(e => {
+    const sent = companyId();
+    const p = api("GET", "/me").then(r => applyMe(r, sent)).catch(e => {
       if (e && e.network) toast("网络不通，请检查网络后刷新", true);
     });
     await Promise.all([p, sleep(700)]);
@@ -1782,6 +1832,8 @@ document.addEventListener("keydown", (e) => {
   if (me()) {
     startPoll();
     refreshPushState().then(() => { if (route.v === "home" || route.v === "mine") render(); });
+    // 新登录后还没选公司就关了 App：接着选
+    if (multiCompany() && lsGet(PICK_KEY)) { state.needPick = true; render(); return; }
     go(TOP_VIEWS.indexOf(startV) >= 0 ? startV : "home");
   } else {
     render();

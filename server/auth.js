@@ -3,13 +3,15 @@
  * 登录鉴权：账号是本系统自己的 users 表（管理员/审批人在「我的 → 新增员工」里加人）。
  * 本服务自己签发/校验 JWT，密钥单独存 .jwt_secret_baoxiao，跟跟单/计件系统互不影响。
  * token 不过期：只有主动退出或账号在本系统里被删才需要重新登录。
+ * 多公司：authRequired 顺带判定当前公司（req.company），审批人、能不能看审批都按公司算（见 companies.js）。
  */
 const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
-const { users, settings, DATA_DIR } = require("./db");
+const { users, DATA_DIR } = require("./db");
+const C = require("./companies");
 
 function loadSecret() {
   if (process.env.JWT_SECRET) return process.env.JWT_SECRET;
@@ -37,30 +39,22 @@ const roleOf = (u) => users.roles().find((r) => r.k === (u && u.role));
 const isAdmin = (u) => !!u && u.role === "admin";
 const roleLabel = (u) => (isAdmin(u) ? "管理员" : ((roleOf(u) || {}).label || (u && u.role) || ""));
 
-/* 审批人：全公司只有一个，由管理员在「我的 → 审批人」里任命（存在本系统的 settings 表）。
- * 只有这个人能审批、确认已报销、删记录；管理员也看得到审批和统计两个页面，但只能看不能操作。
- * 还没任命、或被任命的人在跟单系统里被删了时，管理员暂时兼任，不会出现「没人能批」的空档。 */
-const APPROVER_KEY = "approver_id";
-function approver() {
-  const id = settings.get(APPROVER_KEY);
-  if (!id) return null;
-  const u = users.byId(id);
-  return u && !u.deleted ? u : null;
-}
-const setApprover = (id) => settings.set(APPROVER_KEY, String(id || ""));
-const isApprover = (u) => {
+/* 审批人：每个公司一个，由管理员在「我的 → 审批人」里任命（companies.js，存在本系统的 settings 表）。
+ * 只有这个人能审批这个公司的单、确认已报销、删记录；管理员也看得到审批和统计两个页面，但只能看不能操作。
+ * 这个公司还没任命、或被任命的人离职了 / 被移出这个公司了，管理员暂时兼任，不会出现「没人能批」的空档。 */
+const isApprover = (u, cid) => {
   if (!u) return false;
-  const a = approver();
+  const a = C.approver(cid);
   return a ? u.id === a.id : isAdmin(u);
 };
 // 主管：跟单系统里岗位模板是"主管权限"的都算（业务主管、技术主管，以后新增的主管岗位也自动算上），
 // 认模板不认岗位名字——岗位管理里选了"主管权限"模板就算数，改名字不用改这里。
 const isSupervisor = (u) => (roleOf(u) || {}).template === "supervisor";
-// 审批页/统计页的可见范围：审批人（能操作）+ 管理员 + 主管（只读，不能审批/确认报销/删记录）
-const canViewApprovals = (u) => isApprover(u) || isAdmin(u) || isSupervisor(u);
+// 审批页/统计页的可见范围（某个公司）：审批人（能操作）+ 管理员 + 这个公司的主管（只读，不能审批/确认报销/删记录）
+const canViewApprovals = (u, cid) => isApprover(u, cid) || isAdmin(u) || (isSupervisor(u) && C.isMember(u, cid));
 
-const userPublic = (u) => ({ id: u.id, name: u.name, phone: u.phone, role: u.role,
-  roleLabel: roleLabel(u), isAdmin: isAdmin(u), isSupervisor: isSupervisor(u), isApprover: isApprover(u) });
+const userPublic = (u, cid) => ({ id: u.id, name: u.name, phone: u.phone, role: u.role,
+  roleLabel: roleLabel(u), isAdmin: isAdmin(u), isSupervisor: isSupervisor(u), isApprover: isApprover(u, cid) });
 
 function authRequired(req, res, next) {
   const h = req.headers.authorization || "";
@@ -71,7 +65,11 @@ function authRequired(req, res, next) {
   catch (e) { return res.status(401).json({ error: "登录已失效，请重新登录" }); }
   const u = users.byId(payload.id);
   if (!u || u.deleted) return res.status(401).json({ error: "账号不存在或已被删除" });
+  // 当前公司：请求头 X-Company 是前端记住的公司，不属于（或没带）就落到他所属的第一个公司
+  const company = C.resolve(u, String(req.headers["x-company"] || ""));
+  if (!company) return res.status(403).json({ error: "你还没有被分到任何公司，请联系管理员" });
   req.user = u;
+  req.company = company;
   next();
 }
 
@@ -95,5 +93,5 @@ function verifyFileSig(claimId, fileId, exp, sig) {
 
 module.exports = {
   verifyPassword, hashPassword, signToken, userPublic, authRequired, roleLabel,
-  isAdmin, isApprover, canViewApprovals, approver, setApprover, signedFileUrl, verifyFileSig
+  isAdmin, isApprover, canViewApprovals, signedFileUrl, verifyFileSig
 };

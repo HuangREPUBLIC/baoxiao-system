@@ -487,6 +487,34 @@ table.tbl{border-collapse:collapse;width:100%;font-size:var(--fs-sm);font-varian
 .pick-main{display:flex;flex-direction:column;gap:1px;min-width:0}
 .pick-name{font-size:var(--fs-sm);font-weight:500}
 .pick-sub{font-size:var(--fs-cap);color:var(--ink-2)}
+
+/* ---------- 多公司：公司标签、切换列表、选公司页（只对属于多个公司的人显示，颜色主题不变） ---------- */
+.nav-mid{flex:1;min-width:0;display:flex;flex-direction:column;align-items:center;justify-content:center}
+.nav-mid .nav-title{flex:none;max-width:100%}
+.co-chip{display:inline-flex;align-items:center;gap:1px;margin-top:1px;padding:0 4px 0 8px;height:18px;border:0;border-radius:var(--radius-pill);
+  background:var(--mint-soft);color:var(--green-2);font-size:var(--fs-micro);font-weight:600;line-height:1}
+.co-chip svg{width:12px;height:12px}
+.co-target{display:flex;align-items:center;gap:6px;margin:0 0 10px;padding:0 4px;font-size:var(--fs-sub);color:var(--ink-2)}
+.co-target svg{width:16px;height:16px;flex:none}
+.co-target b{color:var(--green-2)}
+.co-list{border:1px solid var(--line);border-radius:var(--radius-sm);overflow:hidden}
+.co-item{display:flex;align-items:center;gap:12px;width:100%;min-height:56px;padding:12px 14px;border:0;border-top:1px solid var(--line);
+  background:var(--card);color:var(--ink);text-align:left;transition:background-color 140ms ease}
+.co-item:first-child{border-top:0}
+.co-item:active{background:var(--bg)}
+.co-mark{width:36px;height:36px;flex:none;border-radius:10px;display:flex;align-items:center;justify-content:center;
+  background:var(--mint-soft);color:var(--green-2);font-weight:700;font-size:var(--fs-md)}
+.co-main{flex:1;min-width:0;display:flex;flex-direction:column}
+.co-short{font-size:var(--fs-md);font-weight:600}
+.co-name{font-size:var(--fs-cap);color:var(--ink-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.co-badge{flex:none;font-size:var(--fs-cap);color:var(--warn-ink);background:var(--warn-soft);padding:2px 8px;border-radius:var(--radius-pill)}
+.co-tick{flex:none;display:flex;color:var(--green)}
+.co-tick svg{width:20px;height:20px}
+.co-pick-sub{font-size:var(--fs-sm);color:var(--ink-2);margin:6px 0 0}
+.co-checks{display:flex;flex-wrap:wrap;gap:18px;padding:4px 0}
+.co-check{display:inline-flex;align-items:center;gap:7px;font-size:var(--fs-md);cursor:pointer}
+.co-check input{width:19px;height:19px;margin:0;accent-color:var(--green)}
+.dot-inline{width:8px;height:8px;flex:none;border-radius:50%;background:var(--bad)}
 .settle-box{text-align:center;padding:2px 0 4px}
 .settle-sub{color:var(--ink-2);font-size:var(--fs-sub);margin-top:2px}
 .guide{text-align:left}
@@ -577,6 +605,16 @@ html.lb-open,html.lb-open body{overflow:hidden}
   .dsb-foot-main{min-width:0}
   .dsb-foot-name{font-size:var(--fs-sub);font-weight:600}
   .dsb-foot-role{font-size:var(--fs-micro);color:var(--ink-2)}
+  /* 多公司：电脑上侧边栏顶部就是当前公司 + 切换入口，标题下的公司标签不再重复 */
+  .co-chip{display:none}
+  .nav-mid{align-items:flex-start}
+  button.dsb-brand{position:relative;width:100%;border:0;background:none;color:inherit;text-align:left;
+    border-radius:var(--radius-sm);padding:6px 8px;margin-bottom:12px}
+  button.dsb-brand:hover{background:var(--bg)}
+  .dsb-brand-main{min-width:0}
+  .dsb-brand.switchable .dsb-co{display:flex;align-items:center;gap:2px;color:var(--green-2);font-weight:600;font-size:var(--fs-cap)}
+  .dsb-brand .dsb-co svg{width:13px;height:13px}
+  .dsb-brand .dot{position:absolute;top:8px;right:8px;width:8px;height:8px;border-radius:50%;background:var(--bad)}
 
   .tabbar,.nav-bell{display:none}
   .navbar-in{max-width:1040px;padding:0 28px;height:60px}

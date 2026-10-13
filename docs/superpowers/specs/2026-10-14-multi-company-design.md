@@ -97,16 +97,16 @@
 1. **公司标签**：「报销」「审批」「统计」三个页面的标题下方显示当前公司简称的小标签（带向下箭头），点了弹出切换列表。
 2. **「记一笔」**：表单顶部一行「提交到 宝坻分部」。
 3. **「我的」**：通知那组里加一行「切换公司」，右边灰字显示当前公司简称；另一个公司有未读 / 待批时带小红点。
-4. **切换列表**：底部弹出，每行一个公司（方块里是简称的第一个字：总 / 宝，下面一行是全称），当前的打勾，其他公司后面显示未读 / 待批。点了就切换：清掉当前公司的页面数据，停在同一个页面类型重新加载，提示「已切换到 宝坻分部」。
+4. **切换列表**：用系统现有的居中弹窗（跟「审批人」「删除」这些弹窗一致），每行一个公司（方块里是简称的第一个字：总 / 宝，下面一行是全称），当前的打勾，其他公司后面显示未读 / 待批。点了就切换：清掉当前公司的页面数据，停在同一个页面类型重新加载，提示「已切换到 宝坻分部」。
 5. **新登录选公司页**：全屏，「选择要进入的公司」+「以后可以在『我的』里切换」，列出他被加入的公司。
 
 颜色、主题都不变。
 
 ## 数据
 
+公司就两家、没有管理界面，实现时直接写成 `server/companies.js` 里的常量 `COMPANIES`（hq 总部、bd 宝坻分部，顺序就是排序），不建 companies 表。
+
 ```sql
-CREATE TABLE companies (id TEXT PRIMARY KEY, name TEXT NOT NULL, short TEXT NOT NULL, sort INTEGER NOT NULL);
--- 种子：('hq', '天津锦利国际贸易有限公司', '总部', 1), ('bd', '天津锦利宝坻分部', '宝坻分部', 2)
 CREATE TABLE user_companies (user_id TEXT NOT NULL, company_id TEXT NOT NULL, PRIMARY KEY (user_id, company_id));
 ALTER TABLE claims        ADD COLUMN company_id TEXT NOT NULL DEFAULT 'hq';
 ALTER TABLE settlements   ADD COLUMN company_id TEXT NOT NULL DEFAULT 'hq';
@@ -118,7 +118,7 @@ ALTER TABLE notifications ADD COLUMN company_id TEXT NOT NULL DEFAULT 'hq';
 
 ### 迁移（服务启动时自动做，可以重复跑）
 
-1. 建 companies、user_companies 两张表，插入两家公司（已存在就跳过）。
+1. 建 user_companies 表。
 2. claims、settlements、notifications 缺 company_id 列就补上，默认值 'hq' 让老数据全部归到总部。
 3. 只做一次（settings 里记 `companies_migrated`）：所有在职、非管理员的员工放进全部公司。
 4. 老的 `approver_id` 设置原样搬到 `approver_id:hq`（立娓阿姨变成总部的审批人），删掉旧的键。

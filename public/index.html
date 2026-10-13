@@ -19,7 +19,7 @@
   <!-- JS 跑起来之前先有一份静态的欢迎界面，手机上打开不会先白屏 -->
   <div id="app"><div class="login-page"><div class="login-inner"><div class="login-brand">
     <div class="login-logo"><img src="/app-icon.svg" alt=""></div>
-    <p class="login-company">天津锦利国际贸易有限公司</p>
+    <p class="login-company">天津锦利</p>
     <h1 class="login-title">费用报销</h1>
   </div></div></div></div>
   <div class="msg" id="msg" role="status" aria-live="polite"></div>
@@ -29,6 +29,7 @@
     document.addEventListener("gesturestart", function (e) { e.preventDefault(); }, { passive: false });
     document.addEventListener("dblclick", function (e) { e.preventDefault(); }, { passive: false });
   </script>
+  <script src="/company.js"></script>
   <script src="/app.js"></script>
   <script>
     if ("serviceWorker" in navigator) {
