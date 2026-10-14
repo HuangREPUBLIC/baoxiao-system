@@ -5,9 +5,9 @@
  * 把「提交 → 管理员审批 → 统计 → 确认已报销 → 选择删除记录」整条流程和权限边界都走一遍，最后自动清理。
  * 不碰真实的 data/ 目录，也不碰跟单系统的库。
  * 假账号：吴管理(admin) 张三(业务员) 李四(业务主管，岗位模板 template=supervisor) 王五(下厂员) 已离职(deleted)
- * 审批人由管理员任命，每个公司一个；还没任命时管理员暂时兼任——前面的测试都跑在「总部、没任命」这个状态下，
+ * 审批人由管理员任命，每个公司一个；还没任命时管理员暂时兼任——前面的测试都跑在「惠锦制衣、没任命」这个状态下，
  * 后面专门验证任命之后的权限：审批人能操作，管理员和主管（业务主管/技术主管这类岗位模板）只能看。
- * 多公司（总部 hq / 宝坻分部 bd）：请求不带 X-Company 就落在总部，所以前面的老测试原样跑在总部；
+ * 多公司（惠锦制衣 hq / 宝坻分部 bd）：请求不带 X-Company 就落在惠锦制衣，所以前面的老测试原样跑在惠锦制衣；
  * 最后几个「多公司：」测试专门验证两个公司互相隔离。启动前先造一个多公司上线前的老库，验证迁移。
  */
 const { spawn } = require("child_process");
@@ -22,7 +22,7 @@ const BASE = `http://localhost:${PORT}`;
 const DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "baoxiao-test-"));
 
 // 多公司上线前的老库：一张老单子 + 老的审批人设置（指向一个离职的人，等于没任命，不影响前面的测试）。
-// 启动时应该迁到「总部」：单子记成 hq，approver_id 搬成 approver_id:hq。
+// 启动时应该迁到「惠锦制衣」：单子记成 hq，approver_id 搬成 approver_id:hq。
 (function seedLegacyDb() {
   const { DatabaseSync } = require("node:sqlite");
   const d = new DatabaseSync(path.join(DATA_DIR, "baoxiao.db"));
@@ -109,7 +109,7 @@ function legacyPdf(claim, name) {
 const tests = [];
 const test = (name, fn) => tests.push([name, fn]);
 const T = {};      // 各测试之间共享的 token / 报销单
-const inBd = (token) => ({ token, company: "bd" });   // 在宝坻分部里发请求（不带就落在总部）
+const inBd = (token) => ({ token, company: "bd" });   // 在宝坻分部里发请求（不带就落在惠锦制衣）
 
 test("登录：密码错、离职账号都拒绝；正确账号拿到 token", async () => {
   assert.equal((await apiCall("POST", "/login", { json: { phone: "13800000001", password: "wrong" } })).status, 400);
@@ -123,21 +123,21 @@ test("登录：密码错、离职账号都拒绝；正确账号拿到 token", as
 });
 
 // 紧跟在登录后面：迁移结果要在别的测试改动审批人、员工之前核对
-test("多公司：上线前的老单子、老审批人迁到总部；在职员工放进两个公司，离职的不放", async () => {
+test("多公司：上线前的老单子、老审批人迁到惠锦制衣；在职员工放进两个公司，离职的不放", async () => {
   const { DatabaseSync } = require("node:sqlite");
   const d = new DatabaseSync(path.join(DATA_DIR, "baoxiao.db"), { readOnly: true });
   try {
     assert.equal(d.prepare("SELECT company_id FROM claims WHERE id='legacy-1'").get().company_id, "hq");
     const s = (k) => (d.prepare("SELECT value FROM settings WHERE key=?").get(k) || {}).value;
-    assert.equal(s("approver_id:hq"), "u_gone", "老审批人原样搬成总部的");
+    assert.equal(s("approver_id:hq"), "u_gone", "老审批人原样搬成惠锦制衣的");
     assert.equal(s("approver_id"), "u_gone", "旧的键留着：回滚到多公司之前的版本，审批人不会丢");
     const of = (u) => d.prepare("SELECT company_id FROM user_companies WHERE user_id=? ORDER BY company_id").all(u).map((r) => r.company_id);
     assert.deepEqual(of("u_li"), ["bd", "hq"]);
     assert.deepEqual(of("u_gone"), [], "离职的不放");
   } finally { d.close(); }
   const z = (await apiCall("GET", "/me", { token: T.zhang })).data;
-  assert.equal(z.company.id, "hq", "老设备没带公司，落在总部");
-  assert.deepEqual(z.companies.map((c) => c.short), ["总部", "宝坻分部"]);
+  assert.equal(z.company.id, "hq", "老设备没带公司，落在惠锦制衣");
+  assert.deepEqual(z.companies.map((c) => c.short), ["惠锦制衣", "宝坻分部"]);
   assert.equal((await apiCall("GET", "/me", inBd(T.zhang))).data.company.id, "bd");
   assert.equal((await apiCall("GET", "/me", inBd(T.admin))).data.company.id, "bd", "管理员默认属于全部公司");
 });
@@ -403,7 +403,7 @@ test("导出明细：直接一个 Excel 文件（不是 zip），汇总页 + 每
   const r = await apiCall("POST", "/export", { token: T.admin, json: { ids: [T.c1.id, T.c3.id, T.c2.id] } });
   assert.equal(r.status, 200);
   assert.match(r.headers.get("content-type"), /spreadsheetml/);
-  assert.match(decodeURIComponent(r.headers.get("content-disposition")), /报销明细_总部_2026年8月_2人_1756\.28元\.xlsx/);
+  assert.match(decodeURIComponent(r.headers.get("content-disposition")), /报销明细_惠锦制衣_2026年8月_2人_1756\.28元\.xlsx/);
 
   const wb = new ExcelJS.Workbook();
   await wb.xlsx.load(r.data);
@@ -666,7 +666,7 @@ test("临时照片：每人最多攒 120 张没提交的，多了就拒绝，不
   assert.equal((await uploadFile(T.wang, { data: PNG, type: "image/png", name: "w.png" })).status, 200, "别人照常能传");
 });
 
-/* ---------------- 多公司（总部 hq / 宝坻分部 bd） ---------------- */
+/* ---------------- 多公司（惠锦制衣 hq / 宝坻分部 bd） ---------------- */
 
 test("多公司：两个公司的单子、审批、统计、导出、结清、通知互相看不到", async () => {
   const sub = await apiCall("POST", "/claims", { ...inBd(T.zhang), json: await claimBody(T.zhang,
@@ -675,23 +675,23 @@ test("多公司：两个公司的单子、审批、统计、导出、结清、�
   const c = sub.data.claim;
   assert.equal(c.status, "pending");
   const ids = (r) => r.data.list.map((x) => x.id);
-  assert.ok(!ids(await apiCall("GET", "/claims/mine", { token: T.zhang })).includes(c.id), "总部的「我的报销」里没有");
+  assert.ok(!ids(await apiCall("GET", "/claims/mine", { token: T.zhang })).includes(c.id), "惠锦制衣的「我的报销」里没有");
   assert.ok(ids(await apiCall("GET", "/claims/mine", inBd(T.zhang))).includes(c.id));
-  assert.ok(!ids(await apiCall("GET", "/claims/approvals", { token: T.admin })).includes(c.id), "总部的审批列表里没有");
+  assert.ok(!ids(await apiCall("GET", "/claims/approvals", { token: T.admin })).includes(c.id), "惠锦制衣的审批列表里没有");
   assert.ok(ids(await apiCall("GET", "/claims/approvals", inBd(T.admin))).includes(c.id));
-  assert.equal((await apiCall("GET", "/claims/" + c.id, { token: T.zhang })).status, 404, "在总部打开宝坻的单 = 不存在");
+  assert.equal((await apiCall("GET", "/claims/" + c.id, { token: T.zhang })).status, 404, "在惠锦制衣打开宝坻的单 = 不存在");
   assert.equal((await apiCall("GET", "/claims/" + c.id, inBd(T.zhang))).status, 200);
 
   // 待批数、未读数：当前公司单独算，另一个公司的跟着 companies 列表回来（切换入口上提醒）
   const meHq = (await apiCall("GET", "/me", { token: T.admin })).data;
   assert.equal((await apiCall("GET", "/me", inBd(T.admin))).data.counts.toApprove, 1);
   const bdBadge = meHq.companies.find((x) => x.id === "bd");
-  assert.equal(bdBadge.toApprove, 1, "在总部也知道宝坻有 1 张待批");
+  assert.equal(bdBadge.toApprove, 1, "在惠锦制衣也知道宝坻有 1 张待批");
   assert.ok(bdBadge.unread >= 1);
   assert.equal(meHq.companies.find((x) => x.id === "hq").toApprove, meHq.counts.toApprove);
   assert.equal((await apiCall("GET", "/me", { token: T.zhang })).data.companies.find((x) => x.id === "bd").toApprove, 0, "看不了审批的人不显示待批");
   assert.match((await apiCall("GET", "/notifications", inBd(T.admin))).data.list[0].text, /张三 提交了报销/);
-  assert.ok(!(await apiCall("GET", "/notifications", { token: T.admin })).data.list.some((n) => n.claimId === c.id), "总部的通知里没有");
+  assert.ok(!(await apiCall("GET", "/notifications", { token: T.admin })).data.list.some((n) => n.claimId === c.id), "惠锦制衣的通知里没有");
 
   // 跨公司操作一律当作不存在
   assert.equal((await apiCall("POST", `/claims/${c.id}/approve`, { token: T.admin, json: { version: c.version } })).status, 404);
@@ -706,12 +706,12 @@ test("多公司：两个公司的单子、审批、统计、导出、结清、�
   const inStats = (r) => r.data.people.some((p) => p.claims.some((x) => x.id === c.id));
   assert.ok(!inStats(await apiCall("GET", "/stats?month=2026-10", { token: T.admin })));
   assert.ok(inStats(await apiCall("GET", "/stats?month=2026-10", inBd(T.admin))));
-  assert.equal((await apiCall("POST", "/export", { token: T.admin, json: { ids: [c.id] } })).status, 400, "在总部导不出宝坻的单");
+  assert.equal((await apiCall("POST", "/export", { token: T.admin, json: { ids: [c.id] } })).status, 400, "在惠锦制衣导不出宝坻的单");
   const ex = await apiCall("POST", "/export", { ...inBd(T.admin), json: { ids: [c.id] } });
   assert.equal(ex.status, 200);
   assert.match(decodeURIComponent(ex.headers.get("content-disposition")), /报销明细_宝坻分部_2026年10月_1人_12\.50元\.xlsx/);
   const item = [{ id: c.id, version: ok.data.claim.version }];
-  assert.equal((await apiCall("POST", "/settle", { token: T.admin, json: { items: item } })).status, 409, "在总部结不了宝坻的单");
+  assert.equal((await apiCall("POST", "/settle", { token: T.admin, json: { items: item } })).status, 409, "在惠锦制衣结不了宝坻的单");
   const st = await apiCall("POST", "/settle", { ...inBd(T.admin), json: { items: item } });
   assert.equal(st.status, 200);
   assert.ok(!(await apiCall("GET", "/settlements", { token: T.admin })).data.list.some((x) => x.id === st.data.id));
@@ -721,42 +721,42 @@ test("多公司：两个公司的单子、审批、统计、导出、结清、�
   assert.equal((await apiCall("DELETE", "/settlements/" + st.data.id, inBd(T.admin))).status, 200);
 });
 
-test("多公司：只属于宝坻的人硬说自己在总部，也只能用宝坻的", async () => {
+test("多公司：只属于宝坻的人硬说自己在惠锦制衣，也只能用宝坻的", async () => {
   const put = await apiCall("PUT", "/staff/u_wang", { token: T.admin, json: { name: "王五", phone: "13800000003", role: "follower", companies: ["bd"] } });
   assert.equal(put.status, 200, JSON.stringify(put.data));
   const m = (await apiCall("GET", "/me", { token: T.wang, company: "hq" })).data;
-  assert.equal(m.company.id, "bd", "不属于总部，落到他唯一的公司");
+  assert.equal(m.company.id, "bd", "不属于惠锦制衣，落到他唯一的公司");
   assert.equal(m.companies.length, 1, "只属于一个公司：前端不显示切换入口");
   const r = await apiCall("POST", "/claims", { token: T.wang, company: "hq", json: { category: "其他", amount: "3", spentOn: "2026-10-02" } });
   assert.equal(r.status, 200);
   const id = r.data.claim.id;
-  assert.ok(!(await apiCall("GET", "/claims/approvals", { token: T.admin })).data.list.some((x) => x.id === id), "单子进不了总部");
+  assert.ok(!(await apiCall("GET", "/claims/approvals", { token: T.admin })).data.list.some((x) => x.id === id), "单子进不了惠锦制衣");
   assert.ok((await apiCall("GET", "/claims/approvals", inBd(T.admin))).data.list.some((x) => x.id === id));
-  assert.ok(!(await apiCall("GET", "/staff", { token: T.admin })).data.list.some((u) => u.id === "u_wang"), "总部的员工名单里没有王五了");
+  assert.ok(!(await apiCall("GET", "/staff", { token: T.admin })).data.list.some((u) => u.id === "u_wang"), "惠锦制衣的员工名单里没有王五了");
   assert.equal((await apiCall("DELETE", "/claims/" + id, { token: T.wang })).status, 200);
 });
 
 test("多公司：每个公司各自的审批人，互相批不了；被移出公司就回到管理员兼任", async () => {
   assert.equal((await apiCall("PUT", "/approver", { ...inBd(T.admin), json: { userId: "u_zhang" } })).status, 200);
-  assert.equal((await apiCall("GET", "/approver", { token: T.admin })).data.approver, null, "总部不受影响");
+  assert.equal((await apiCall("GET", "/approver", { token: T.admin })).data.approver, null, "惠锦制衣不受影响");
   const zBd = (await apiCall("GET", "/me", inBd(T.zhang))).data, zHq = (await apiCall("GET", "/me", { token: T.zhang })).data;
   assert.equal(zBd.canAct, true);
   assert.equal(zHq.canAct, false);
   assert.equal(zHq.canView, false);
-  assert.ok(!(await apiCall("GET", "/approver", { token: T.admin })).data.staff.some((u) => u.id === "u_wang"), "总部的候选名单里没有只属于宝坻的人");
+  assert.ok(!(await apiCall("GET", "/approver", { token: T.admin })).data.staff.some((u) => u.id === "u_wang"), "惠锦制衣的候选名单里没有只属于宝坻的人");
   assert.equal((await apiCall("PUT", "/approver", { token: T.admin, json: { userId: "u_wang" } })).status, 400, "不能任命别的公司的人");
 
   // 王五（只属于宝坻）提交 → 通知宝坻的审批人张三；宝坻任命了人，管理员在宝坻只能看
   const w = (await apiCall("POST", "/claims", { token: T.wang, json: { category: "车费", amount: "7", spentOn: "2026-10-03" } })).data.claim;
   assert.match((await apiCall("GET", "/notifications", inBd(T.zhang))).data.list[0].text, /王五 提交了报销/);
   assert.equal((await apiCall("POST", `/claims/${w.id}/approve`, { ...inBd(T.admin), json: { version: w.version } })).status, 403);
-  // 张三自己提交：在宝坻（他是审批人）直接通过，在总部照常待审批
+  // 张三自己提交：在宝坻（他是审批人）直接通过，在惠锦制衣照常待审批
   const own = (await apiCall("POST", "/claims", { ...inBd(T.zhang), json: { category: "餐费", amount: "5", spentOn: "2026-10-03" } })).data.claim;
   assert.equal(own.status, "approved");
   const ownHq = (await apiCall("POST", "/claims", { token: T.zhang, json: { category: "餐费", amount: "5", spentOn: "2026-10-03" } })).data.claim;
   assert.equal(ownHq.status, "pending");
 
-  // 宝坻的审批人张三还属于总部：不能把自己改成主管去看总部的审批
+  // 宝坻的审批人张三还属于惠锦制衣：不能把自己改成主管去看惠锦制衣的审批
   assert.equal((await apiCall("PUT", "/staff/u_zhang", { ...inBd(T.zhang), json: { name: "张三", phone: "13800000001", role: "r_boss" } })).status, 403);
   assert.equal((await apiCall("GET", "/claims/approvals", { token: T.zhang })).status, 403);
 
@@ -779,7 +779,7 @@ test("多公司：审批人只管本公司员工、动不了管理员；手机�
   assert.equal(qb.status, 200);
   const qid = qb.data.user.id;
   const wl = (await apiCall("GET", "/staff", { token: T.wang })).data;
-  assert.ok(!wl.list.some((u) => u.id === qid), "宝坻的审批人看不到只属于总部的人");
+  assert.ok(!wl.list.some((u) => u.id === qid), "宝坻的审批人看不到只属于惠锦制衣的人");
   assert.ok(wl.list.some((u) => u.id === "u_zhang"));
   assert.equal(wl.canAssign, false, "审批人没有「所属公司」勾选项");
   const qbody = { name: "钱八", phone: "13900000011", role: "sales" };
@@ -788,7 +788,7 @@ test("多公司：审批人只管本公司员工、动不了管理员；手机�
   assert.equal((await apiCall("PUT", "/staff/u_admin", { token: T.wang, json: { name: "吴管理", phone: "13800000000", role: "admin" } })).status, 403, "动不了管理员");
   assert.equal((await apiCall("DELETE", "/staff/u_admin", { token: T.wang })).status, 403);
   assert.equal((await apiCall("PUT", "/staff/u_wang", { token: T.wang, json: { name: "王五", phone: "13800000003", role: "admin" } })).status, 400, "也不能把自己改成管理员");
-  // 账号是所有公司通用的：还在总部的人，宝坻的审批人改不了（不然能改掉他的密码顶替登录）
+  // 账号是所有公司通用的：还在惠锦制衣的人，宝坻的审批人改不了（不然能改掉他的密码顶替登录）
   assert.equal((await apiCall("PUT", "/staff/u_zhang", { token: T.wang, json: { name: "张三", phone: "13800000001", role: "sales", password: "hacked1" } })).status, 403);
   assert.equal(wl.list.find((u) => u.id === "u_zhang").canEdit, false, "前端不给编辑按钮");
   assert.equal(wl.list.find((u) => u.id === "u_wang").canEdit, true, "只属于宝坻的自己能改");
@@ -800,7 +800,7 @@ test("多公司：审批人只管本公司员工、动不了管理员；手机�
   assert.ok(!(await apiCall("GET", "/staff", { token: T.admin })).data.list.some((u) => u.id === sid));
   assert.ok((await apiCall("GET", "/staff", inBd(T.admin))).data.list.some((u) => u.id === sid));
 
-  // 手机号已经是总部的人 → 加入宝坻，沿用原账号（名字、密码都不动）
+  // 手机号已经是惠锦制衣的人 → 加入宝坻，沿用原账号（名字、密码都不动）
   const join = await apiCall("POST", "/staff", { token: T.wang, json: { name: "随便写", phone: "13900000011", role: "follower" } });
   assert.equal(join.status, 200);
   assert.equal(join.data.joined, true);
@@ -812,7 +812,7 @@ test("多公司：审批人只管本公司员工、动不了管理员；手机�
   assert.equal((await apiCall("PUT", "/staff/" + qid, { token: T.wang, json: { ...qbody, password: "hacked1" } })).status, 403, "拉进来之后也改不了他的密码");
   assert.equal((await apiCall("POST", "/login", { json: { phone: "13900000011", password: "hacked1" } })).status, 400);
 
-  // 删除 = 移出本公司：宝坻删了，总部照样能用；总部再删，一个都不剩才停用账号
+  // 删除 = 移出本公司：宝坻删了，惠锦制衣照样能用；惠锦制衣再删，一个都不剩才停用账号
   assert.equal((await apiCall("DELETE", "/staff/" + qid, { token: T.wang })).status, 200);
   assert.deepEqual((await apiCall("GET", "/me", { token: qTok })).data.companies.map((c) => c.id), ["hq"]);
   assert.equal((await apiCall("DELETE", "/staff/" + qid, { token: T.admin })).status, 200);

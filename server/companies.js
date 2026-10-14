@@ -1,11 +1,11 @@
 "use strict";
 /**
- * 多公司：总部（天津锦利国际贸易有限公司）+ 宝坻分部（天津锦利宝坻分部），同一个系统、同一个库，数据按公司打标记。
+ * 多公司：惠锦制衣（惠锦制衣有限公司）+ 宝坻分部（天津锦利宝坻分部），同一个系统、同一个库，数据按公司打标记。
  *
  * - 一个人只有一个账号（手机号/密码/岗位），所有公司通用；user_companies 记他属于哪些公司，可以多个。
  *   管理员（role=admin）不用记，默认属于全部公司（以后加公司也自动算进去）。
  * - 当前公司：每台设备自己记，请求头 X-Company 带上来。服务端每个请求都重新判定（resolve）：
- *   属于这个公司就用它；没带、或者已经被移出去了，就落到他所属公司里排第一的（总部排第一）。
+ *   属于这个公司就用它；没带、或者已经被移出去了，就落到他所属公司里排第一的（惠锦制衣排第一）。
  *   所以不管前端传什么，都看不到自己不属于的公司的数据。
  * - 每个公司一个审批人，存 settings 的 approver_id:<公司id>；任命的人在职且属于这个公司才算数，
  *   否则这个公司由管理员临时兼任（跟只有一个公司时的规则一样）。被移出公司时顺手取消他在这个公司的任命，
@@ -15,7 +15,7 @@
 const { db, tx, users, settings } = require("./db");
 
 const COMPANIES = [
-  { id: "hq", name: "天津锦利国际贸易有限公司", short: "总部" },
+  { id: "hq", name: "惠锦制衣有限公司", short: "惠锦制衣" },
   { id: "bd", name: "天津锦利宝坻分部", short: "宝坻分部" }
 ];
 const byId = (id) => COMPANIES.find((c) => c.id === id) || null;
@@ -26,12 +26,12 @@ db.exec(`CREATE TABLE IF NOT EXISTS user_companies (
   company_id TEXT NOT NULL,
   PRIMARY KEY (user_id, company_id)
 )`);
-// 多公司上线前的单子、结清记录、通知都是总部的：补列时默认值 'hq' 就把老数据全部归到总部
+// 多公司上线前的单子、结清记录、通知都是惠锦制衣的：补列时默认值 'hq' 就把老数据全部归到惠锦制衣
 for (const t of ["claims", "settlements", "notifications"]) {
   const cols = db.prepare(`PRAGMA table_info(${t})`).all().map((c) => c.name);
   if (!cols.includes("company_id")) {
     db.exec(`ALTER TABLE ${t} ADD COLUMN company_id TEXT NOT NULL DEFAULT 'hq'`);
-    console.log(`[migrate] ${t} 增加 company_id 列，老数据归总部`);
+    console.log(`[migrate] ${t} 增加 company_id 列，老数据归惠锦制衣`);
   }
 }
 db.exec(`
@@ -39,7 +39,7 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_settlements_company ON settlements(company_id, created_at);
   CREATE INDEX IF NOT EXISTS idx_notif_company ON notifications(user_id, company_id, created_at);
 `);
-// 只做一次：在职员工先原样放进全部公司（以后由管理员慢慢分），老的审批人抄成总部的审批人
+// 只做一次：在职员工先原样放进全部公司（以后由管理员慢慢分），老的审批人抄成惠锦制衣的审批人
 // （老的 approver_id 留着不删：万一要回滚到多公司之前的版本，审批人不会丢）。
 // 本系统还一个员工都没有时先不做（第一次启动还没从跟单系统搬人），等有人了再做
 if (!settings.get("companies_migrated") && users.active().length) {
@@ -50,7 +50,7 @@ if (!settings.get("companies_migrated") && users.active().length) {
     if (old && !settings.get("approver_id:hq")) settings.set("approver_id:hq", old);
     settings.set("companies_migrated", "1");
   });
-  console.log("[migrate] 多公司：在职员工已放进全部公司，原审批人改为总部的审批人");
+  console.log("[migrate] 多公司：在职员工已放进全部公司，原审批人改为惠锦制衣的审批人");
 }
 
 /* ================= 归属 ================= */
