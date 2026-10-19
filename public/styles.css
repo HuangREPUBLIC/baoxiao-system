@@ -514,6 +514,9 @@ table.tbl{border-collapse:collapse;width:100%;font-size:var(--fs-sm);font-varian
 .co-checks{display:flex;flex-wrap:wrap;gap:18px;padding:4px 0}
 .co-check{display:inline-flex;align-items:center;gap:7px;font-size:var(--fs-md);cursor:pointer}
 .co-check input{width:19px;height:19px;margin:0;accent-color:var(--green)}
+.co-checks.rows{flex-direction:column;gap:8px}
+.co-row{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.co-access{width:auto;min-width:96px;padding-top:6px;padding-bottom:6px}
 .dot-inline{width:8px;height:8px;flex:none;border-radius:50%;background:var(--bad)}
 .settle-box{text-align:center;padding:2px 0 4px}
 .settle-sub{color:var(--ink-2);font-size:var(--fs-sub);margin-top:2px}

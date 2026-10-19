@@ -1112,7 +1112,7 @@ function vStats() {
     <div class="stat-sub">${d.count} 笔 · ${d.people.length} 人${d.scope === "mine" ? " · 只含你审批通过的" : ""}</div>
     ${d.count ? catBarHtml(d.byCategory, d.total, "catbar") + legend : ""}
     ${d.pending.count ? `<div class="note warn">另有 ${d.pending.count} 笔待审批（${money(d.pending.amount)}）还没算进来</div>` : ""}
-    ${d.count && state.canAct ? `<div class="stat-acts"><button class="btn" onclick="A.settle('')">${icon("check")}全部已报销</button>
+    ${d.count ? `<div class="stat-acts">${state.canAct ? `<button class="btn" onclick="A.settle('')">${icon("check")}全部已报销</button>` : ""}
       <button class="btn ghost" onclick="A.exportStats()">${icon("download")}导出明细</button></div>` : ""}
   </section>`;
   const people = d.people.length
@@ -1209,7 +1209,8 @@ function vStaffList() {
   // 管理员能看到每个人属于哪些公司。u.canEdit 是服务端说的能不能改他的账号（还属于别的公司的人只有管理员能改）；
   // 删除 = 移出本公司，谁都能做，只是审批人碰不了管理员账号
   const coNames = (u) => d.canAssign && d.companies.length > 1 && u.role !== "admin"
-    ? " · " + d.companies.filter(c => u.companyIds.indexOf(c.id) >= 0).map(c => c.short).join("、") : "";
+    ? " · " + d.companies.filter(c => u.companyIds.indexOf(c.id) >= 0)
+      .map(c => c.short + (u.viewerIds.indexOf(c.id) >= 0 ? "（只查看）" : "")).join("、") : "";
   return `<div class="card">${d.list.map((u) => {
     const main = `<span class="row-ic" style="background:#0A84FF">${icon("staff")}</span>
       <div class="row-main"><div class="row-label">${esc(u.name)}</div>
@@ -1510,6 +1511,7 @@ const A = {
     const roleOpts = (d.canAssign ? [roleOpt("admin", "管理员")] : []).concat(d.roles.map(r => roleOpt(r.k, r.label))).join("");
     const pickCos = d.canAssign && d.companies.length > 1;
     const coOn = (c) => u ? u.companyIds.indexOf(c.id) >= 0 : c.id === state.company.id;
+    const coView = (c) => !!u && u.viewerIds.indexOf(c.id) >= 0;
     modal({
       title: u ? "编辑员工" : "新增员工", okText: "保存",
       html: `${u ? "" : `<div class="m-body">填手机号、岗位，保存后立刻能登录，初始密码是 123456（员工自己登录后可以在「我的」里改）。</div>`}
@@ -1518,17 +1520,21 @@ const A = {
           <label class="field"><span>手机号</span><input class="in" id="st-phone" type="tel" inputmode="numeric" maxlength="11" autocomplete="off" value="${esc(u ? u.phone : "")}"></label>
           ${u ? `<label class="field"><span>新密码</span><input class="in" id="st-pw" type="password" maxlength="64" autocomplete="new-password" placeholder="不改就留空"></label>` : ""}
           <label class="field"><span>岗位</span><select class="in" id="st-role">${roleOpts}</select></label>
-          ${pickCos ? `<div class="field"><span>所属公司（管理员岗位不用勾，默认全部）</span><div class="co-checks">${d.companies.map(c =>
-            `<label class="co-check"><input type="checkbox" name="st-co" value="${c.id}"${coOn(c) ? " checked" : ""}>${esc(c.short)}</label>`).join("")}</div></div>` : ""}
+          ${pickCos ? `<div class="field"><span>所属公司（管理员岗位不用勾，默认全部）。「只查看」= 能记一笔，还能看这个公司的审批、统计、导出明细，不能审批</span>
+            <div class="co-checks rows">${d.companies.map(c => `<div class="co-row">
+              <label class="co-check"><input type="checkbox" name="st-co" value="${c.id}"${coOn(c) ? " checked" : ""}>${esc(c.short)}</label>
+              <select class="in co-access" id="st-view-${c.id}" aria-label="${esc(c.short)}的身份">
+                <option value="">正常</option><option value="1"${coView(c) ? " selected" : ""}>只查看</option></select></div>`).join("")}</div></div>` : ""}
         </div>`,
       onOk: async () => {
         const val = (k) => { const el = $(k); return el ? el.value.trim() : ""; };
         const body = { name: val("st-name"), phone: val("st-phone"), role: val("st-role") };
         if (u && val("st-pw")) body.password = val("st-pw");
-        if (pickCos) body.companies = Array.prototype.map.call(document.querySelectorAll('input[name="st-co"]:checked'), el => el.value);
+        if (pickCos) body.companies = Array.prototype.map.call(document.querySelectorAll('input[name="st-co"]:checked'),
+          el => ({ id: el.value, viewer: val("st-view-" + el.value) === "1" }));
         const r = await api(u ? "PUT" : "POST", u ? "/staff/" + u.id : "/staff", body);
         // 手机号原来就是别的公司的员工：服务端把他加进来，沿用原账号
-        const into = (body.companies || [state.company.id]).map(id => (d.companies.find(c => c.id === id) || state.company).short).join("、");
+        const into = (body.companies || [{ id: state.company.id }]).map(x => (d.companies.find(c => c.id === x.id) || state.company).short).join("、");
         toast(r.joined ? `${r.user.name} 原来就有账号，已加入${into}，沿用原来的账号和密码`
           : u ? `已保存 ${r.user.name}` : `已添加 ${r.user.name}（${r.user.roleLabel}），初始密码 123456`);
         if (route.v === "staffList") { state.staffList = await api("GET", "/staff"); render(); }

@@ -163,7 +163,8 @@ test("/me：还没任命审批人时管理员兼任；主管默认能看审批/�
     assert.equal((await apiCall("GET", p, { token: T.zhang })).status, 403, p);
     assert.equal((await apiCall("GET", p, { token: T.li })).status, 200, p + "（主管能看）");
   }
-  assert.equal((await apiCall("POST", "/export", { token: T.li, json: { ids: [] } })).status, 403, "导出还是只有审批人能做");
+  assert.equal((await apiCall("POST", "/export", { token: T.li, json: { ids: [] } })).status, 400, "能看统计的人都能导出（这里只是没选单子）");
+  assert.equal((await apiCall("POST", "/export", { token: T.zhang, json: { ids: [] } })).status, 403, "看不了统计的人不能导出");
   assert.equal((await apiCall("GET", "/approvers", { token: T.zhang })).status, 404, "不再有选审批人的接口");
   assert.equal((await apiCall("GET", "/approver", { token: T.zhang })).status, 403, "任命只有管理员能碰");
   assert.equal((await apiCall("GET", "/approver", { token: T.li })).status, 403, "主管也不能任命审批人");
@@ -584,7 +585,7 @@ test("任命审批人：被任命的人能审批，管理员只剩查看", async
   // 确认已报销：管理员 403，张三可以；导出明细管理员仍然能用（只读）
   const item = [{ id: c.id, version: ok.data.claim.version }];
   assert.equal((await apiCall("POST", "/settle", { token: T.admin, json: { items: item } })).status, 403);
-  assert.equal((await apiCall("POST", "/export", { token: T.admin, json: { ids: [c.id] } })).status, 403, "导出明细也只有审批人能做");
+  assert.equal((await apiCall("POST", "/export", { token: T.admin, json: { ids: [c.id] } })).status, 200, "管理员只读，但能导出明细");
   assert.equal((await apiCall("POST", "/export", { token: T.zhang, json: { ids: [c.id] } })).status, 200);
   const st = await apiCall("POST", "/settle", { token: T.zhang, json: { items: item } });
   assert.equal(st.status, 200);
@@ -840,6 +841,48 @@ test("多公司：推送标题——属于多个公司的人前面带公司简�
   assert.ok(pushed("u_wang", "新的报销待审批"), "王五只属于宝坻，推送跟以前一样");
   await apiCall("PUT", "/approver", { ...inBd(T.admin), json: {} });
   for (const id of [a, b]) assert.equal((await apiCall("DELETE", "/claims/" + id, inBd(T.admin))).status, 200);
+});
+
+test("多公司：只查看——能看审批和统计、能导出，不能审批/确认报销/管员工/当审批人；能记一笔", async () => {
+  const hq = { token: T.wang, company: "hq" };
+  // 王五只属于宝坻；管理员把他加进惠锦制衣，身份「只查看」
+  const put = await apiCall("PUT", "/staff/u_wang", { ...inBd(T.admin),
+    json: { name: "王五", phone: "13800000003", role: "follower", companies: [{ id: "hq", viewer: true }, "bd"] } });
+  assert.equal(put.status, 200, JSON.stringify(put.data));
+  assert.deepEqual(put.data.user.companyIds, ["hq", "bd"]);
+  assert.deepEqual(put.data.user.viewerIds, ["hq"]);
+  const m = (await apiCall("GET", "/me", hq)).data;
+  assert.equal(m.company.id, "hq");
+  assert.equal(m.canView, true, "能看审批和统计");
+  assert.equal(m.canAct, false, "但不能操作");
+  assert.equal((await apiCall("GET", "/me", inBd(T.wang))).data.canView, false, "在宝坻还是普通员工");
+
+  // 张三在惠锦制衣提交一笔：王五看得到，批不了；管理员（惠锦制衣没任命，临时兼任）批
+  const c = (await apiCall("POST", "/claims", { token: T.zhang, json: { category: "车费", amount: "9", spentOn: "2026-10-05" } })).data.claim;
+  assert.ok((await apiCall("GET", "/claims/approvals", hq)).data.list.some((x) => x.id === c.id));
+  const seen = (await apiCall("GET", "/claims/" + c.id, hq)).data.claim;
+  assert.equal(seen.can.decide, false);
+  assert.equal(seen.can.delete, false);
+  assert.equal((await apiCall("POST", `/claims/${c.id}/approve`, { ...hq, json: { version: c.version } })).status, 403);
+  const ok = await apiCall("POST", `/claims/${c.id}/approve`, { token: T.admin, json: { version: c.version } });
+  assert.equal(ok.status, 200);
+  assert.ok((await apiCall("GET", "/stats?month=2026-10", hq)).data.people.some((p) => p.claims.some((x) => x.id === c.id)));
+  assert.equal((await apiCall("POST", "/export", { ...hq, json: { ids: [c.id] } })).status, 200, "能下载明细");
+  assert.equal((await apiCall("POST", "/settle", { ...hq, json: { items: [{ id: c.id, version: ok.data.claim.version }] } })).status, 403, "不能确认已报销");
+  assert.equal((await apiCall("GET", "/staff", hq)).status, 403, "不能管惠锦制衣的员工");
+  assert.equal((await apiCall("PUT", "/approver", { token: T.admin, json: { userId: "u_wang" } })).status, 400, "只查看的人不能当审批人");
+  assert.ok(!(await apiCall("GET", "/approver", { token: T.admin })).data.staff.some((u) => u.id === "u_wang"), "也不在候选名单里");
+
+  // 能记一笔：交给惠锦制衣的审批人
+  const own = (await apiCall("POST", "/claims", { ...hq, json: { category: "餐费", amount: "4", spentOn: "2026-10-05" } })).data.claim;
+  assert.equal(own.status, "pending");
+  assert.ok((await apiCall("GET", "/claims/approvals", { token: T.admin })).data.list.some((x) => x.id === own.id));
+
+  // 改回「正常」：就是普通员工，看不了审批了
+  assert.equal((await apiCall("PUT", "/staff/u_wang", { token: T.admin, json: { name: "王五", phone: "13800000003", role: "follower", companies: ["hq", "bd"] } })).data.user.viewerIds.length, 0);
+  assert.equal((await apiCall("GET", "/me", hq)).data.canView, false);
+  for (const id of [c.id, own.id]) assert.equal((await apiCall("DELETE", "/claims/" + id, { token: T.admin })).status, 200);
+  await apiCall("PUT", "/staff/u_wang", { token: T.admin, json: { name: "王五", phone: "13800000003", role: "follower", companies: ["bd"] } });
 });
 
 test("前端静态资源：首页、manifest 不缓存、单页兜底", async () => {

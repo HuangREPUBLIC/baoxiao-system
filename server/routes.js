@@ -15,7 +15,8 @@
  *   - 所有员工：提交报销；看、改、删自己没通过的单（已通过/已报销的不能再改/删，免得统计对不上）
  *   - 审批人（每个公司一个，管理员任命）：审批所有人的单、确认已报销、删除报销记录；自己提交的直接算通过
  *   - 管理员 + 这个公司的主管（跟单系统岗位模板是"主管权限"的，比如业务主管/技术主管）：能看审批页和月底统计
- *     （包括别人的单和发票），但不能审批、不能确认已报销、不能导出——只读。
+ *     （包括别人的单和发票）、能导出明细，但不能审批、不能确认已报销——只读。
+ *     在某个公司是「只查看」身份的人（管理员在员工管理里设，见 companies.js）在那个公司也一样只读。
  *     这个公司还没任命审批人时管理员暂时兼任，任命之后管理员和主管就只剩「看」。任命入口在「我的 → 审批人」。
  *   审批/统计相关的接口对其他人一律 403，前端也根本不显示这些入口。
  *   - 员工管理在 staff.js（管理员 + 审批人，审批人只管本公司）。
@@ -183,7 +184,8 @@ router.get("/approver", A.authRequired, adminRequired, (req, res) => {
   const a = C.approver(req.company.id);
   res.json({
     approver: a ? { id: a.id, name: a.name } : null,
-    staff: C.membersOf(req.company.id).map((u) => ({ id: u.id, name: u.name, roleLabel: A.roleLabel(u) }))
+    staff: C.membersOf(req.company.id).filter((u) => !C.isViewer(u, req.company.id))
+      .map((u) => ({ id: u.id, name: u.name, roleLabel: A.roleLabel(u) }))
   });
 });
 
@@ -194,6 +196,7 @@ router.put("/approver", A.authRequired, adminRequired, (req, res) => {
   if (id) {
     u = users.byId(id);
     if (!u || u.deleted || !C.isMember(u, cid)) throw bad("这个员工不存在、已经离职了，或者不在本公司");
+    if (C.isViewer(u, cid)) throw bad("他在本公司是「只查看」身份，不能当审批人");
   }
   const before = C.approver(cid);
   const beforeId = before ? before.id : "";
@@ -461,7 +464,7 @@ router.post("/claims/:id/reject", A.authRequired, (req, res) => {
   res.json({ claim: claimPublic(getClaim(r.id), req.user) });
 });
 
-/* ---------------- 月底统计 / 导出 / 已报销（管理员能看数字，导出和确认报销只有审批人能做） ---------------- */
+/* ---------------- 月底统计 / 导出 / 已报销（能看统计的人都能导出，确认报销只有审批人能做） ---------------- */
 router.get("/stats", A.authRequired, approvalViewRequired, (req, res) => {
   const me = req.user;
   const q = req.query.month;
@@ -498,8 +501,8 @@ router.get("/stats", A.authRequired, approvalViewRequired, (req, res) => {
   });
 });
 
-// 导出明细（仅审批人）：一个 Excel 文件，发票图片直接嵌在表格里，不影响任何数据
-router.post("/export", A.authRequired, approverRequired, async (req, res, next) => {
+// 导出明细（能看统计的人都能导：审批人、管理员、主管、只查看的人）：一个 Excel 文件，发票图片直接嵌在表格里，不影响任何数据
+router.post("/export", A.authRequired, approvalViewRequired, async (req, res, next) => {
   try {
     const ids = idList((req.body || {}).ids);
     if (!ids.length) throw bad("没有要导出的单子");

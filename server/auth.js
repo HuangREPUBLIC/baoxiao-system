@@ -50,8 +50,9 @@ const isApprover = (u, cid) => {
 // 主管：跟单系统里岗位模板是"主管权限"的都算（业务主管、技术主管，以后新增的主管岗位也自动算上），
 // 认模板不认岗位名字——岗位管理里选了"主管权限"模板就算数，改名字不用改这里。
 const isSupervisor = (u) => (roleOf(u) || {}).template === "supervisor";
-// 审批页/统计页的可见范围（某个公司）：审批人（能操作）+ 管理员 + 这个公司的主管（只读，不能审批/确认报销/删记录）
-const canViewApprovals = (u, cid) => isApprover(u, cid) || isAdmin(u) || (isSupervisor(u) && C.isMember(u, cid));
+// 审批页/统计页的可见范围（某个公司）：审批人（能操作）+ 管理员 + 这个公司的主管 + 这个公司「只查看」身份的人
+// （后面几种只读：能看、能导出明细，不能审批/确认报销/删记录）
+const canViewApprovals = (u, cid) => isApprover(u, cid) || isAdmin(u) || (isSupervisor(u) && C.isMember(u, cid)) || C.isViewer(u, cid);
 
 const userPublic = (u, cid) => ({ id: u.id, name: u.name, phone: u.phone, role: u.role,
   roleLabel: roleLabel(u), isAdmin: isAdmin(u), isSupervisor: isSupervisor(u), isApprover: isApprover(u, cid) });

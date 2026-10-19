@@ -8,6 +8,7 @@
  * 多公司（companies.js）：一个人一个账号，所有公司通用，user_companies 记他属于哪些公司。
  *   - 列表只有当前公司的人（管理员属于全部公司，每个公司都列着）。
  *   - 管理员新增/编辑时可以勾「所属公司」（companies，不传就是当前公司）；不是管理员岗位的至少勾一个。
+ *     每个公司还能选身份：正常 / 只查看（companies 里写 { id, viewer: true }，只写公司 id 就是正常）。
  *     审批人没有这一项：加的人只进本公司，编辑保存时保证这个人还在本公司。
  *   - 手机号已经是别的公司的在职员工：不报重复，直接把他加入本公司（管理员勾了哪些就加哪些），
  *     姓名、岗位、密码都不动，沿用原来的账号。已经在本公司了才报重复。
@@ -35,7 +36,7 @@ const staffManagerRequired = (req, res, next) => (A.isAdmin(req.user) || A.isApp
   ? next() : res.status(403).json({ error: "只有管理员和审批人可以管理员工" });
 
 const staffPublic = (u) => ({ id: u.id, name: u.name, phone: u.phone, role: u.role, roleLabel: A.roleLabel(u),
-  companyIds: C.companiesOf(u).map((c) => c.id) });
+  companyIds: C.companiesOf(u).map((c) => c.id), viewerIds: C.viewerIdsOf(u) });
 
 // 能不能改这个人的账号：管理员都能；审批人只能改「只属于自己当审批人的公司」的人（管理员账号属于全部公司，自然改不了）
 const canEditAccount = (u, t) => A.isAdmin(u) || C.companiesOf(t).every((c) => A.isApprover(u, c.id));
@@ -59,13 +60,15 @@ function parseStaffBody(body, byAdmin) {
   if (role === "admin" ? !byAdmin : !users.roles().some((r) => r.k === role)) throw bad(role === "admin" ? "只有管理员能设置管理员岗位" : "请选择岗位");
   return { name, phone, role };
 }
-// 所属公司：只有管理员能勾；不传就是当前公司（编辑时不传 = 不改原来的归属，只保证还在本公司）；不是管理员岗位的至少勾一个
+// 所属公司和身份，返回 [{ id, viewer }]：只有管理员能勾、能设「只查看」；不传就是当前公司、正常身份
+// （编辑时不传 = 不改原来的归属和身份，只保证还在本公司）；不是管理员岗位的至少勾一个
 function parseCompanies(req, role) {
   const v = (req.body || {}).companies;
-  if (!A.isAdmin(req.user) || v === undefined) return [req.company.id];
-  const ids = C.COMPANIES.map((c) => c.id).filter((id) => Array.isArray(v) && v.map(String).includes(id));
-  if (!ids.length && role !== "admin") throw bad("请至少勾选一个所属公司");
-  return ids;
+  if (!A.isAdmin(req.user) || v === undefined) return [{ id: req.company.id, viewer: false }];
+  const want = new Map((Array.isArray(v) ? v : []).map((x) => x && typeof x === "object" ? [String(x.id), !!x.viewer] : [String(x), false]));
+  const list = C.COMPANIES.filter((c) => want.has(c.id)).map((c) => ({ id: c.id, viewer: want.get(c.id) }));
+  if (!list.length && role !== "admin") throw bad("请至少勾选一个所属公司");
+  return list;
 }
 
 router.get("/staff", A.authRequired, staffManagerRequired, (req, res) => {
@@ -83,7 +86,7 @@ router.post("/staff", A.authRequired, staffManagerRequired, (req, res) => {
   const cids = parseCompanies(req, f.role);
   const dup = users.byPhone(f.phone);
   if (dup) {
-    if (cids.every((cid) => C.isMember(dup, cid))) throw bad("这个手机号已经是本公司员工了");
+    if (cids.every((e) => C.isMember(dup, e.id))) throw bad("这个手机号已经是本公司员工了");
     C.join(dup.id, cids);
     return res.json({ user: staffPublic(dup), joined: true });
   }

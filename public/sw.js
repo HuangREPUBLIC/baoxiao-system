@@ -1,5 +1,5 @@
 // 版本号变了就会丢弃旧缓存。改动前端后 bump 这个数字。
-const CACHE = "baoxiao-v12";
+const CACHE = "baoxiao-v13";
 const SHELL = ["/", "/index.html", "/company.js", "/app.js", "/styles.css", "/manifest.webmanifest",
   "/app-icon.svg", "/icon-192.png", "/icon-512.png", "/apple-touch-icon.png"];
 
